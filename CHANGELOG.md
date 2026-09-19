@@ -2,6 +2,43 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.2.3 — Bittle contact solver: impratio (2026-09-19)
+
+One change to `creatures/bittle/bittle.xml`, and it alters the physics: contact results recorded
+before it are not comparable with later ones.
+
+`<option>` gains `impratio="100"`. MuJoCo treats contacts as soft constraints; with elliptic
+friction cones the normal and friction forces are solved together, so a loaded foot can creep
+regardless of the friction coefficient. The MuJoCo documentation recommends the Newton solver
+with elliptic cones and a large `impratio`; the quadrupeds in MuJoCo Menagerie use 100. The
+model already had the Newton solver (default) and elliptic cones, only `impratio` was at its
+default of 1.
+
+Measured upstream with `diagnose_contact.py` (bittle-mujoco) on the open-loop trot `trF`,
+10 cycles: total slip about 13 % lower. The same investigation found larger sim-to-real
+differences that are **not** part of this change: the stand pose sits 11 mm lower than the
+real robot (consistent with a ~25° knee offset in the OpenCat angle conversion, not yet
+confirmed on hardware), and the joint model (damping 1.5, armature 0.01, no force limit) does
+not behave like a micro servo. Details: `docs/CONTACT_DIAGNOSTIC.md` in bittle-mujoco.
+
+Regression (canonical 10k run, `scene flat`, 10,000 steps): 0 falls, upright throughout.
+
+| metric | before | after |
+|---|---|---|
+| max distance | 0.282 m | 0.292 m |
+| PCI | 0.0847 | 0.0678 |
+| PF->PkC weight | 0.3343 | 0.3378 |
+| cerebellar correction | 0.0099 | 0.0049 |
+
+The new values are the reference for later changes. Standing and settling are unchanged
+(dz -13.0 mm, no self-contact over 2000 free steps).
+
+Package version stamps: `src/__init__.py` and the seven subpackage markers now all carry
+`0.8.2.3`. Until now the root stood at `0.8.2` and the subpackages still at `0.8.0-dev`.
+No code changes.
+
+In sync with the standalone model repository at `github.com/MarcHesse/bittle-mujoco`.
+
 ## v0.8.2.2 — The Bittle's head is solid (2026-09-03)
 
 One change to `creatures/bittle/bittle.xml`, and it alters the physics: anything that measures

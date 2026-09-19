@@ -13,7 +13,7 @@ pattern generator, embodied emotions, and reward-modulated spike-timing-dependen
 SNN + cerebellum learn to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.2).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.2.3).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
@@ -151,6 +151,11 @@ upright by hand, or pass `--recover` to drive the OpenCat stand posture on side/
 > **Sim-to-real note.** Closing the simulation-to-hardware gap on the Bittle is an active
 > research arc, not a solved benchmark. Distances and roll amplitudes differ between sim and
 > hardware, and the public code reflects work in progress rather than a finished result.
+> A comparison of the Bittle model with the real robot (September 2026) found the simulated
+> stand pose about 11 mm lower than the hardware and a joint model that is stiffer than the
+> real servos; both are documented upstream in
+> [bittle-mujoco/docs/CONTACT_DIAGNOSTIC.md](https://github.com/MarcHesse/bittle-mujoco/blob/main/docs/CONTACT_DIAGNOSTIC.md)
+> and not yet changed in the model.
 
 ## Published validation (Paper 1, Unitree Go2)
 
@@ -283,7 +288,7 @@ mhflocke/
 │   └── behavior/                   # Drive-based behaviour planner
 ├── creatures/
 │   └── bittle/                     # Petoi Bittle X configuration
-│       ├── bittle.xml              # MJCF (measured inertia)
+│       ├── bittle.xml              # MJCF (measured masses, impratio 100)
 │       ├── scene_mhflocke.xml      # Training scene
 │       ├── profile.json            # Robot profile + SNN topology
 │       ├── cpg_config.json         # Evolved CPG parameters

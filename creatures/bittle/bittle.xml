@@ -57,12 +57,17 @@
      maximum.
      THIS CHANGES THE PHYSICS: wall-distance results up to and including
      30.08.2026 are not comparable with later ones.
-     In sync with the upstream bittle-mujoco model repo as of 03.09.2026.
+     IMPRATIO (2026-09-19). impratio="100" added to <option> against MuJoCo's
+     soft-contact foot creep (MuJoCo recommendation: Newton + elliptic cone +
+     large impratio; Menagerie quadrupeds use 100). Open-loop trF: ~13 % less
+     slip. THIS CHANGES THE PHYSICS: contact results up to and including
+     18.09.2026 are not comparable with later ones.
+     In sync with the upstream bittle-mujoco model repo as of 19.09.2026.
 -->
 <mujoco model="bittle">
   <compiler angle="radian" meshdir="meshes_obj" autolimits="true" inertiafromgeom="false"/>
 
-  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" cone="elliptic"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" cone="elliptic" impratio="100"/>
 
   <default>
     <joint limited="true" damping="1.5" armature="0.01" frictionloss="0.15"/>
