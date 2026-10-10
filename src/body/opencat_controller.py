@@ -25,13 +25,15 @@ Architecture:
 Conversion chain:
     OpenCat degrees → MJCF radians
     Formula: mjcf_rad = (oc_deg - rest_deg) * axis_sign * pi / 180
-    rest_deg: upper leg = 75, lower leg = -55 (from OpenCat currentAng[])
+    rest_deg: upper leg = 75, lower leg = -80 (see REST_LOWER below)
     axis_sign: per-actuator, from MJCF joint axis definitions
 
 Reference: OpenCatEsp32/src/OpenCat.h, InstinctBittleESP.h
 """
 
-__version__ = "1.1"      # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "1.2"      # module version (MAJOR.MINOR; MAJOR = contract change)
+#   1.2 (10.10.2026): knee rest angle -55 -> -80, stand knee 85 -> 110 deg.
+#   Matches the measured stand height of a real Bittle X in kbalance.
 __logbook__ = 65         # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
@@ -58,7 +60,14 @@ from src.body.opencat_data import GAITS, POSES
 
 # Rest angles from OpenCat currentAng[] (LL_LEG boot position)
 REST_UPPER = 75    # degrees, indices 8-11
-REST_LOWER = -55   # degrees, indices 12-15
+# REST_LOWER was -55 (OpenCat currentAng[] boot value) until 10.10.2026. With -55
+# the simulated stand pose sat 11 mm too low: shoulder 79 mm and knee 39 mm above
+# the floor, against 90 mm and 50 mm measured on a real Bittle X in kbalance. The
+# whole difference was below the knee, and a constant +25 deg on every knee
+# command reproduced both heights exactly (bittle-mujoco docs/CONTACT_DIAGNOSTIC.md).
+# -80 applies that offset in the conversion itself. The round trip MJCF -> OpenCat
+# uses the same constant, so the angles sent to a real robot are unchanged.
+REST_LOWER = -80   # degrees, indices 12-15
 
 # OpenCat servo rotation directions (indices 8-15)
 # Used at servo PWM level, NOT needed for gait conversion
@@ -93,11 +102,12 @@ GAIT_COL_MAP = [
 POSE_DOF_OFFSET = 8  # pose[8:16] = walking DOF
 
 # MJCF stand position (all actuators at rest)
+# = convert_pose('balance'): shoulder 30-75 = -45 deg, knee 30-(-80) = 110 deg.
 STAND_CTRL = np.array([
-    -0.7854, +1.4835,  # RF: shoulder, knee
-    -0.7854, +1.4835,  # LF: shoulder, knee
-    +0.7854, +1.4835,  # RR: shoulder, knee
-    +0.7854, +1.4835,  # LR: shoulder, knee
+    -0.7854, +1.9199,  # RF: shoulder, knee
+    -0.7854, +1.9199,  # LF: shoulder, knee
+    +0.7854, +1.9199,  # RR: shoulder, knee
+    +0.7854, +1.9199,  # LR: shoulder, knee
 ])
 
 # OpenCat frame rate: 50 Hz (20 ms per frame)

@@ -11,7 +11,9 @@ Joint order (MH-FLOCKE actuator index):
   6: LR shoulder   7: LR knee
 """
 
-__version__ = "1.0"
+__version__ = "1.1"
+#   1.1 (10.10.2026): rest_knee_deg -55 -> -80, STAND_CTRL knee 85 -> 110 deg,
+#   in line with opencat_controller.REST_LOWER.
 __logbook__ = 123
 
 import math
@@ -46,7 +48,7 @@ class BittleConfig:
 
     # OpenCat rest angles (boot position from currentAng[])
     rest_shoulder_deg: float = 75.0
-    rest_knee_deg: float = -55.0
+    rest_knee_deg: float = -80.0   # was -55 until 10.10.2026, see opencat_controller.REST_LOWER
 
 
 # Joint definitions
@@ -191,13 +193,13 @@ def convert_opencat_frame(frame: list) -> np.ndarray:
 
 STAND_CTRL = np.array([
     -0.7854,  # RF shoulder
-    +1.4835,  # RF knee
+    +1.9199,  # RF knee
     -0.7854,  # LF shoulder
-    +1.4835,  # LF knee
+    +1.9199,  # LF knee
     +0.7854,  # RR shoulder
-    +1.4835,  # RR knee
+    +1.9199,  # RR knee
     +0.7854,  # LR shoulder
-    +1.4835,  # LR knee
+    +1.9199,  # LR knee
 ])
 
 STAND_QPOS_BODY = np.array([

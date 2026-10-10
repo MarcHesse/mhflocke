@@ -2,6 +2,46 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.2.4 — Bittle knee conversion corrected (2026-10-10)
+
+One change to how OpenCat angles become MuJoCo joint targets, and it alters every gait and pose
+the Bittle runs: results recorded before it are not comparable with later ones.
+
+The knee rest angle goes from -55 deg (OpenCat's boot value in `currentAng[]`) to -80 deg, in
+`src/body/opencat_controller.py` (`REST_LOWER`), `src/body/bittle.py` (`rest_knee_deg`) and
+`src/brain/opencat_gait.py`. The stand pose follows: knees 85 -> 110 deg in `STAND_CTRL` and in
+the `stand` keyframe of `creatures/bittle/bittle.xml`.
+
+Why: with -55 the simulated Bittle stood 11 mm lower than a real Bittle X in `kbalance`
+(shoulder axis 79 vs 90 mm, knee 39 vs 50 mm above the floor). The shoulder-to-knee height
+matched, so the whole difference was below the knee, and a constant +25 deg on every knee command
+reproduced both heights. Measured upstream with the corrected model: shoulder 90.3 mm, knee
+50.4 mm, shank 20.7 deg from vertical; the open-loop trot `trF` travels 1162 mm instead of
+729 mm over 10 cycles, with 0.2 deg yaw drift instead of 39.4 deg. Details:
+`docs/CONTACT_DIAGNOSTIC.md` in bittle-mujoco.
+
+The conversion back to OpenCat angles uses the same constant, so the angles a real robot receives
+are unchanged; `kbalance` is still 30 deg on every joint.
+
+Regression (canonical 10k run, `scene flat`, 10,000 steps): 0 falls, upright throughout.
+
+| metric | before | after |
+|---|---|---|
+| max distance | 0.292 m | 0.535 m |
+| PCI | 0.0678 | 0.0339 |
+| PF->PkC weight | 0.3378 | 0.4394 |
+| cerebellar correction | 0.0049 | 0.0225 |
+
+The new values are the reference for later changes.
+
+Known limit, not changed: the knee upper limit of 2.6 rad (149 deg) was sized under the old
+conversion. With -80 the rear knees of the `lifted` pose ask for 155 deg and are clipped; gaits
+stay well inside the limit.
+
+Package version stamps: all eight markers now carry `0.8.2.4`.
+
+In sync with the standalone model repository at `github.com/MarcHesse/bittle-mujoco`.
+
 ## v0.8.2.3 — Bittle contact solver: impratio (2026-09-19)
 
 One change to `creatures/bittle/bittle.xml`, and it alters the physics: contact results recorded

@@ -9,7 +9,9 @@ This class cycles through the pre-recorded frames at the correct rate,
 producing the exact same motor commands as the real Bittle firmware.
 """
 
-__version__ = "1.0"       # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "1.1"       # module version (MAJOR.MINOR; MAJOR = contract change)
+#   1.1 (10.10.2026): knee rest angle -55 -> -80, stand knee 85 -> 110 deg,
+#   in line with src/body/opencat_controller.REST_LOWER.
 __logbook__ = 27          # mh-logbuch module entry
 __status__  = "neu"       # active | veraltet | neu
 
@@ -20,7 +22,7 @@ from typing import Optional
 
 # Rest angles from OpenCat currentAng[] boot position
 _REST_SHOULDER = 75   # indices 8-11
-_REST_KNEE = -55      # indices 12-15
+_REST_KNEE = -80      # indices 12-15 (was -55, see opencat_controller.REST_LOWER)
 
 # OpenCat frame column order:
 # [LF_sh, RF_sh, RR_sh, LR_sh, LF_kn, RF_kn, RR_kn, LR_kn]
@@ -41,8 +43,8 @@ _FRAME_MAP = [
 
 # Stand ctrl (same as bittle.py STAND_CTRL)
 _STAND_CTRL = np.array([
-    -0.7854, +1.4835, -0.7854, +1.4835,
-    +0.7854, +1.4835, +0.7854, +1.4835,
+    -0.7854, +1.9199, -0.7854, +1.9199,
+    +0.7854, +1.9199, +0.7854, +1.9199,
 ])
 
 
