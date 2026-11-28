@@ -108,6 +108,11 @@ class DriveMotorBridge:
             smell_direction=sensor_data.get('smell_direction', 0.0),
             sound_intensity=sensor_data.get('sound_intensity', 0.0),
             sound_direction=sensor_data.get('sound_direction', 0.0),
+            # Spatial danger (23.08.2026): the planner had no obstacle channel
+            # at all, so it kept selecting exploration in front of a wall the
+            # spatial map already knew about. See behavior_planner._choose_next.
+            danger=sensor_data.get('danger', 0.0),
+            danger_side=sensor_data.get('danger_side', 0.0),
         )
 
         # BehaviorPlanner decides next behavior

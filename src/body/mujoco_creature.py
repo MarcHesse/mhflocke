@@ -21,7 +21,18 @@ v0.5.1: Continuous topology scaling (Issue #142).
   - Hardware-matched sensor encoding (--hardware-sensors flag)
 """
 
-__version__ = "0.5.3"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.4"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.4 (10.10.2026): optional linear input encoding for --hardware-sensors
+#   (_input_encoding = 'linear'), default 'gauss' = unchanged. See
+#   _get_sensor_input_hardware() and scripts/probe_output_drive.py.
+#   Same day: optional rate decoder (_snn_decoder = 'ema'), default 'step' =
+#   unchanged. See decode_motor_spikes_ema().
+#   11.10.2026: optional R-STDP motor path (_snn_motor_path = 'add'), default
+#   'off' = unchanged. Logbook #318: compute_corrections() ignores snn_controls,
+#   so in simulation the output layer never reached the joints.
+#   11.10.2026: _snn_io = 'hardware' (train_baby --snn-io hardware): encode and
+#   decode exactly like the Bittle bridge, via src/brain/snn_io.py. Default
+#   'sim' = unchanged.
 __logbook__ = 53          # mh-logbuch module entry
 __status__  = "active"     # active | veraltet | neu
 
@@ -81,6 +92,45 @@ def decode_motor_spikes(spike_counts: torch.Tensor, n_per_joint: int,
         controls.append(np.clip(ctrl, -1.0, 1.0))
     
     return controls
+
+
+def decode_motor_spikes_ema(spike_counts: torch.Tensor, n_per_joint: int,
+                            substeps: int, state: dict,
+                            tau: float = 30.0, r_ref: float = 0.05) -> List[float]:
+    """Rate decoder with temporal integration (10.10.2026, logbook #312).
+
+    decode_motor_spikes() divides the push-pull difference of ONE control step
+    by substeps * half, so ctrl = 1.0 needs one spike per substep (1000 Hz at
+    1 ms per substep). Measured on the Bittle network (scripts/
+    probe_output_drive.py): output neurons fire ~0.015 per substep, i.e. 0 or
+    1 spike per control step, the per-step readout is mostly 0 or +-0.1, its
+    step-to-step jitter is twice its mean, and it carries no measurable input
+    information (R^2 = 0 on the CPG phase).
+
+    This variant keeps an exponential moving average of push and pull counts
+    per joint over `tau` control steps and divides by a reachable reference
+    rate `r_ref` (spikes per neuron per substep) instead of 1.0. With tau=30
+    and r_ref=0.05 the probe gave |ctrl| ~0.12 with jitter ~0.02.
+
+    Args:
+        state: per-creature dict that holds the EMA between calls.
+        tau:   EMA time constant in control steps (30 at dt 0.002 = 60 ms).
+        r_ref: firing rate that maps to |ctrl| = 1.
+    """
+    half = max(1, n_per_joint // 2)
+    n_j = len(spike_counts) // n_per_joint
+    push = np.array([float(spike_counts[j * n_per_joint:j * n_per_joint + half].sum())
+                     for j in range(n_j)])
+    pull = np.array([float(spike_counts[j * n_per_joint + half:(j + 1) * n_per_joint].sum())
+                     for j in range(n_j)])
+    if state.get('push') is None or len(state['push']) != n_j:
+        state['push'] = np.zeros(n_j)
+        state['pull'] = np.zeros(n_j)
+    a = 1.0 / max(1.0, float(tau))
+    state['push'] += a * (push - state['push'])
+    state['pull'] += a * (pull - state['pull'])
+    ctrl = (state['push'] - state['pull']) / (substeps * half * max(1e-6, float(r_ref)))
+    return [float(c) for c in np.clip(ctrl, -1.0, 1.0)]
 
 
 # ================================================================
@@ -320,6 +370,17 @@ class MuJoCoCreature:
         # Hardware-matched sensor mode (set by builder)
         self._hardware_sensors = False
         self._hardware_n_input = 48  # default Freenove channel count
+        # Input encoding for the hardware-matched path: 'gauss' (rate_encode,
+        # unchanged default) or 'linear' (set by train_baby --input-encoding).
+        self._input_encoding = 'gauss'
+        # SNN input/output definition: 'sim' (unchanged) or 'hardware' = the
+        # Bittle bridge's encoding and decoding from src/brain/snn_io.py (#318).
+        self._snn_io = 'sim'
+        self._snn_io_ramp_s = 40.0
+        # Input code inside --snn-io hardware: 'raw' (bridge) or 'unsigned'
+        # (snn_io.encode_unsigned_bittle); gain applies to 'unsigned' only.
+        self._snn_io_encoding = 'raw'
+        self._snn_io_gain = 1.0
 
         # Sensor/Motor Dimensionen
         self._n_sensor_channels = self._count_sensor_channels()
@@ -522,6 +583,11 @@ class MuJoCoCreature:
         transferred to the Raspberry Pi without sensor mismatch.
         """
         n_act = self.world.n_actuators if hasattr(self.world, '_model') else 12
+
+        # --snn-io hardware (#318): the Bittle bridge's input, from snn_io.
+        if getattr(self, '_snn_io', 'sim') == 'hardware' and n_act <= 8:
+            return self._get_sensor_input_bittle_hw(n_act)
+
         joint_angles_rad = self.world._data.qpos[self._qpos_offset:self._qpos_offset+n_act] if hasattr(self.world, '_data') else np.zeros(n_act)
         
         # CPG phase input (stored by training loop)
@@ -545,6 +611,18 @@ class MuJoCoCreature:
                 joint_angles_rad, cpg_phase_val, imu_data,
                 obstacle_distance=obstacle_dist)
         
+        # Linear encoding (10.10.2026, logbook #312). With one input neuron per
+        # channel, rate_encode() puts that neuron's preferred value at 0.0 with
+        # sigma 1.5, so the current only moves between 1.6 and 2.0 over the whole
+        # value range, higher values give LESS current, zero-valued padding gets
+        # the maximum, and the signed CPG sin/cos lose their sign (+0.5 and -0.5
+        # give the same current). scripts/probe_output_drive.py measured the
+        # effect: phase information at the output stays near the chance floor
+        # with rate_encode and rises about threefold above it with a linear code.
+        enc_mode = getattr(self, '_input_encoding', 'gauss')
+        if enc_mode == 'linear':
+            sensory = self._linearize_sensory(sensory, joint_angles_rad, n_act)
+
         # Population Coding: 48 values -> n_input SNN neurons
         n = self.snn.config.n_neurons
         snn_input = torch.zeros(n, device=self.snn.device, dtype=self.snn.dtype)
@@ -555,9 +633,15 @@ class MuJoCoCreature:
         
         idx = 0
         for val in sensory:
-            encoded = rate_encode(float(val), neurons_per_channel,
-                                  min_val=0.0, max_val=1.0,  # Hardware values are 0-1
-                                  gain=threshold * 2.0)
+            if enc_mode == 'linear':
+                # Monotonic: current = gain * u, u in [0, 1]. Same maximum
+                # current as rate_encode (2 * v_threshold).
+                u = min(1.0, max(0.0, float(val)))
+                encoded = torch.full((neurons_per_channel,), threshold * 2.0 * u)
+            else:
+                encoded = rate_encode(float(val), neurons_per_channel,
+                                      min_val=0.0, max_val=1.0,  # Hardware values are 0-1
+                                      gain=threshold * 2.0)
             end = min(idx + neurons_per_channel, n_input, n)
             actual_len = end - idx
             if actual_len > 0:
@@ -573,6 +657,85 @@ class MuJoCoCreature:
             snn_input[hidden_ids] += tonic
         
         return snn_input
+
+    def _get_sensor_input_bittle_hw(self, n_act: int) -> torch.Tensor:
+        """SNN input exactly as bridge_bittle_wifi._snn_step builds it (#318).
+
+        Differences to the simulator's own path, all deliberate because the
+        real robot works this way:
+        - joint angles are the COMMANDED targets (world ctrl, actuator order),
+          not measured qpos: the Bittle reports no servo positions;
+        - values go in directly as current, no population code, no gain;
+        - CPG sin/cos and pitch/roll/yaw keep their sign;
+        - upright = 1 - min(1, (|pitch| + |roll|) / 90), the bridge's formula;
+        - no ultrasonic channel (the bridge's SNN input has none). The
+          rangefinder is still read and stored for the training loop.
+        """
+        from src.brain.snn_io import (encode_hardware_bittle, encode_unsigned_bittle,
+                                      encode_onoff_bittle)
+        ctrl = np.array(self.world._data.ctrl[:n_act], dtype=np.float64)
+        cpg = getattr(self, '_cpg_phase_input', np.array([0.0, 1.0], dtype=np.float32))
+        imu = extract_imu_from_mujoco(self.world._data.qpos)
+        self._obstacle_distance = (self.world._read_rangefinder()
+                                   if hasattr(self.world, '_read_rangefinder') else -1.0)
+        if getattr(self, '_snn_io_encoding', 'raw') == 'onoff':
+            snn_input = encode_onoff_bittle(
+                self.snn, ctrl, float(cpg[0]), float(cpg[1]),
+                imu['pitch'], imu['roll'], imu['yaw'],
+                gain=float(getattr(self, '_snn_io_gain', 1.0)), tonic_default=0.0)
+        elif getattr(self, '_snn_io_encoding', 'raw') == 'unsigned':
+            snn_input = encode_unsigned_bittle(
+                self.snn, ctrl, float(cpg[0]), float(cpg[1]),
+                imu['pitch'], imu['roll'], imu['yaw'],
+                gain=float(getattr(self, '_snn_io_gain', 1.0)), tonic_default=0.0)
+        else:
+            snn_input = encode_hardware_bittle(
+                self.snn, ctrl, float(cpg[0]), float(cpg[1]),
+                imu['pitch'], imu['roll'], imu['yaw'], tonic_default=0.0)
+        # 17.10.2026 (#341): constant current on motor_hidden so the R-STDP
+        # pathway carries (measured: ~0.2 % activity without, ~1.5 % with 0.5).
+        _mht = float(getattr(self, '_mh_tonic', 0.0))
+        if _mht > 0.0 and 'motor_hidden' in self.snn.populations:
+            snn_input[self.snn.populations['motor_hidden'].cpu()] += _mht
+        return snn_input.to(device=self.snn.device, dtype=self.snn.dtype)
+
+    def _joint_encoding_range(self) -> float:
+        """Half-width of the joint-angle range used by the linear encoding.
+
+        Taken from the model's actuator ctrlrange (Bittle: 2.6 rad), so the
+        whole commanded range maps into [0, 1]. encode_sensory_bittle() uses
+        rad/pi + 0.5 and clips at +-90 deg, which since the knee correction of
+        10.10.2026 (stand knee 110 deg, trot ~60-134 deg) leaves the knee
+        channels at the clip most of the time.
+        """
+        try:
+            r = float(np.max(np.abs(self.world._model.actuator_ctrlrange)))
+            if r > 0:
+                return r
+        except Exception:
+            pass
+        return float(np.pi)
+
+    def _linearize_sensory(self, sensory, joint_angles_rad, n_act):
+        """Map the hardware-matched channel values to [0, 1] for the linear code.
+
+        - Bittle (<= 8 DOF): joint channels 0-7 recomputed from the raw joint
+          angles over the actuator range; CPG channels 8-9 from [-1, 1].
+        - Freenove (48 ch): joint channels are already servo-normalised to
+          [0, 1]; only the CPG channels 12-13 are mapped from [-1, 1].
+        IMU, upright and ultrasonic channels are already in [0, 1].
+        """
+        s = np.array(sensory, dtype=np.float32).copy()
+        if n_act <= 8:
+            rng = self._joint_encoding_range()
+            for i in range(min(8, len(joint_angles_rad))):
+                s[i] = float(np.clip((float(joint_angles_rad[i]) / rng + 1.0) * 0.5, 0.0, 1.0))
+            cpg_ch = (8, 9)
+        else:
+            cpg_ch = (12, 13)
+        for c in cpg_ch:
+            s[c] = float(np.clip((float(s[c]) + 1.0) * 0.5, 0.0, 1.0))
+        return s
 
     # ================================================================
     # THINK
@@ -617,8 +780,28 @@ class MuJoCoCreature:
         Wenn CPG aktiv (_cpg_base gesetzt): CPG-Basis + SNN-Korrekturen
         Ohne CPG: Population Voting direkt.
         """
-        snn_controls = decode_motor_spikes(
-            output_spikes, self.NEURONS_PER_MOTOR, self.SNN_SUBSTEPS)
+        _hw_io = getattr(self, '_snn_io', 'sim') == 'hardware'
+        if _hw_io:
+            # Bittle bridge decoding (#318): push-pull of this step, ramped in
+            # over _snn_io_ramp_s seconds of body time (bridge: 200 steps at
+            # ~5 Hz). The bridge's 0.3 gain is motor_scale here (default 0.3).
+            from src.brain.snn_io import decode_push_pull, ramp as _io_ramp
+            _t_s = self._step_count * float(self.world._model.opt.timestep)
+            _r = _io_ramp(t_s=_t_s, ramp_s=getattr(self, '_snn_io_ramp_s', 40.0))
+            snn_controls = [float(c) * _r for c in decode_push_pull(
+                output_spikes, self.NEURONS_PER_MOTOR, self.SNN_SUBSTEPS,
+                full_scale=float(getattr(self, '_snn_io_full_scale', 1.0)))]
+        elif getattr(self, '_snn_decoder', 'step') == 'ema':
+            if getattr(self, '_snn_decoder_state', None) is None:
+                self._snn_decoder_state = {}
+            snn_controls = decode_motor_spikes_ema(
+                output_spikes, self.NEURONS_PER_MOTOR, self.SNN_SUBSTEPS,
+                self._snn_decoder_state,
+                tau=getattr(self, '_snn_decoder_tau', 30.0),
+                r_ref=getattr(self, '_snn_decoder_rref', 0.05))
+        else:
+            snn_controls = decode_motor_spikes(
+                output_spikes, self.NEURONS_PER_MOTOR, self.SNN_SUBSTEPS)
 
         # Pad/truncate auf Anzahl Actuatoren
         n_act = self.world.n_actuators
@@ -653,6 +836,27 @@ class MuJoCoCreature:
                 corrections = self.actor_critic.compute_corrections(snn_controls, upright=_up2)
             except TypeError:
                 corrections = self.actor_critic.compute_corrections(snn_controls)
+            # Instrumentation (11.10.2026, #324): the cerebellar correction alone,
+            # after motor_scale, before any R-STDP part is added. Read by
+            # train_baby into the dense FLOG frames (cb_corr). No effect on control.
+            _ms_cb = float(getattr(self, 'motor_scale', 1.0))
+            self._dbg_cb_controls = [float(c) * _ms_cb for c in corrections]
+            # R-STDP motor path (11.10.2026, logbook #318). compute_corrections()
+            # of CerebellarLearning takes snn_controls but never uses them: since
+            # the first public commit the decoded output layer (the pathway R-STDP
+            # trains) had no effect on the simulated joints. Both hardware bridges
+            # add it (bridge_bittle_wifi: joints + snn_corr; freenove_bridge:
+            # gate.blend). 'add' does the same here, on top of the cerebellar
+            # correction and before motor_scale. Default 'off' = unchanged.
+            if (getattr(self, '_snn_motor_path', 'off') == 'add'
+                    or getattr(self, '_snn_io', 'sim') == 'hardware'):
+                # --snn-io hardware always adds, as the bridge does (weight 1).
+                _w = (1.0 if getattr(self, '_snn_io', 'sim') == 'hardware'
+                      else float(getattr(self, '_snn_motor_weight', 1.0)))
+                _rstdp = [_w * float(s) for s in snn_controls]
+                corrections = [float(c) + r for c, r in zip(corrections, _rstdp)]
+                _ms_dbg = float(getattr(self, 'motor_scale', 1.0))
+                self._dbg_rstdp_controls = [r * _ms_dbg for r in _rstdp]
             controls = list(np.clip(corrections, -1.0, 1.0))
         else:
             controls = snn_controls
@@ -691,14 +895,27 @@ class MuJoCoCreature:
         self._dbg_mixed_controls = list(controls)
 
         # Add reflex commands (emergency overrides)
+        # A running get-up owns the joints (23.08.2026). Everything from here on
+        # -- reflexes, terrain corrections, spinal tone, the OpenCat balance term
+        # -- writes onto the SAME eight joints as the recovery sequence, and none
+        # of them knows a sequence is running. The balance term is the worst of
+        # them: on a robot lying on its back it computes its own righting
+        # correction from the quaternion and fights the sequence with different
+        # angles. Measured: with all of this active the robot needed 3669 steps
+        # to get off its back and usually failed; the same sequence in isolation
+        # rights it in ~500 steps, and with --no-competence-gate in ~210.
+        # Biology: a righting reflex suppresses postural reflexes for its
+        # duration -- they are antagonists, not contributors. The firmware does
+        # the same, holding gyroBalanceQ off for the acrobatic skills.
+        _recovery = getattr(self, '_recovery_active', False)
         reflex_cmd = getattr(self, '_reflex_cmd', None)
-        if reflex_cmd is not None:
+        if reflex_cmd is not None and not _recovery:
             reflex_scale = getattr(self, 'reflex_scale', 1.0)
             controls = [c + r * reflex_scale for c, r in zip(controls, reflex_cmd)]
 
         # Terrain reflex corrections (Phase B ATR)
         terrain_corr = getattr(self, '_terrain_corr', None)
-        if terrain_corr is not None:
+        if terrain_corr is not None and not _recovery:
             controls = [c + t for c, t in zip(controls, terrain_corr)]
 
         # Spinal segments: muscle tone + stretch reflex + Golgi tendon organ
@@ -757,7 +974,7 @@ class MuJoCoCreature:
                 # raw_ctrl contains DELTAS from standing.
                 # Apply OpenCat balance corrections if available.
                 balance = getattr(self, '_opencat_balance', None)
-                if balance is not None:
+                if balance is not None and not getattr(self, '_recovery_active', False):
                     quat = self.world._data.qpos[3:7]
                     balance_corr = balance.compute(quat)
                     target_q = target_q + balance_corr[:n]
@@ -977,7 +1194,8 @@ class MuJoCoCreatureBuilder:
               no_vision: bool = False,
               profile: dict = None,
               izh_cerebellum: bool = True,
-              protect_cerebellum: bool = True) -> 'MuJoCoCreature':
+              protect_cerebellum: bool = True,
+              bilateral_symmetry: bool = True) -> 'MuJoCoCreature':
         """
         Baut eine MuJoCo-Kreatur aus Genome (oder fertigem XML).
         
@@ -1231,6 +1449,24 @@ class MuJoCoCreatureBuilder:
                                     (4, 6), (5, 7)]
             else:
                 _bilateral_pairs = []
+            # 08.09.2026: the averaging can be switched off. It was introduced
+            # against DRIFT -- random L/R asymmetry that R-STDP amplifies into a
+            # consistent rightward pull. But a wanted TURN is the same quantity,
+            # and the fix does not distinguish the two: it sets the network's
+            # starting asymmetry to exactly zero, so any steering has to be built
+            # up from nothing by the reward signal. Measured 07-08.09.2026: what was
+            # read as the network's share (1.4 to 4.5 percent of the steering
+            # asymmetry, asym_snn) is the CEREBELLAR correction -- see logbook
+            # #318 (11.10.2026): compute_corrections() discards the decoded output
+            # layer, so in simulation these weights reach the joints only through
+            # a few synapses that synaptogenesis grows from the output layer into
+            # granule cells (#319). --snn-motor-path add connects them directly.
+            # Whether the symmetry is the cap is testable -- hence the flag.
+            # Default True = unchanged, bit-identical to every run before this.
+            # Expect drift to come back when it is off. That is the trade-off, and
+            # the point is to see how large it is next to the steering gained.
+            if not bilateral_symmetry:
+                _bilateral_pairs = []
             _out_start = out_ids[0].item()
             _n_per_joint = max(1, n_output // world.n_actuators)
             _idx = snn._weight_indices
@@ -1252,7 +1488,11 @@ class MuJoCoCreatureBuilder:
                         _avg = (_w[_left_mask].mean() + _w[_right_mask].mean()) / 2.0
                         _w[_left_mask] = _avg
                         _w[_right_mask] = _avg
-            print(f'  MH->Output bilateral symmetry enforced ({len(_bilateral_pairs)} joint pairs)')
+            if bilateral_symmetry:
+                print(f'  MH->Output bilateral symmetry enforced ({len(_bilateral_pairs)} joint pairs)')
+            else:
+                print('  MH->Output bilateral symmetry DISABLED -- random L/R init kept. '
+                      'Expect drift (Issue #145); NOT comparable to normal runs.')
 
             # motor_hidden recurrent (pattern memory)
             snn.connect_populations('motor_hidden', 'motor_hidden',

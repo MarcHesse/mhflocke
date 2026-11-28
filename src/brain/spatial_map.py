@@ -40,8 +40,12 @@ Biology:
 Author: MH-FLOCKE Level 15 v0.7.0
 """
 
-__version__ = "0.2.0"
-__logbook__ = 98
+__version__ = "0.3.0"     # 0.3.0 (14.08.2026): 'danger' landmarks exempt from position_decay
+__logbook__ = 98          # mh-logbuch module entry
+__status__  = "active"     # active | veraltet | neu
+#   NOTE: SPATIAL_MAP_VERSION below is a DATA field -- it is written into state_dict()
+#   and read back by load_state_dict(), so it is deliberately NOT the module version
+#   and is left at v0.1.0 until the serialised format itself changes.
 
 import numpy as np
 from dataclasses import dataclass, field
@@ -167,9 +171,17 @@ class SpatialMap:
             self._trail.append(self.position.copy())
             # deque maxlen handles eviction automatically
 
-        # Decay landmark confidence
+        # Decay landmark confidence.
+        # Known issue #280 (14.08.2026): 'danger' landmarks are exempt as well. The wall
+        # anchor in train_baby is stamped WRITE-ONCE (the latch prevents the 0.10-m-ahead
+        # point from sweeping as yaw scrubs), so observe_landmark never runs again for it
+        # and nothing can raise its confidence back up. With decay at 0.9999/step it falls
+        # below the 0.1 visibility threshold used by get_danger_nearby()/nearest_landmark()
+        # after ~23k steps -- measured: confidence 0.0 at the end of a 100k run, i.e. the
+        # remembered wall was invisible to BOTH readers for most of the run. A remembered
+        # danger that fades without ever being refreshable is not a memory, it is a leak.
         for lm in self.landmarks.values():
-            if lm.category != 'home':  # Home never decays
+            if lm.category not in ('home', 'danger'):  # home and remembered danger never decay
                 lm.confidence *= self.position_decay
 
     def observe_landmark(self, name: str, relative_position: np.ndarray,

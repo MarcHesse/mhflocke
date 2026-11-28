@@ -33,7 +33,15 @@ The IMU line is prefixed with "MCU:" (MPU6050) or "ICM:" (ICM42670) and holds
 accel x/y/z then yaw/pitch/roll.
 """
 
-__version__ = "3.3"       # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "3.4.1"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   3.4.1 (11.10.2026): _snn_step encodes and decodes through src/brain/snn_io.py
+#   (shared with the simulator, logbook #318). No behaviour change: the module
+#   holds exactly the code that stood here.
+#   3.4 (30.08.2026): the accelerometer is no longer discarded. Every MCU:/ICM: line
+#   was parsed for acc x/y/z and then thrown away, so only yaw/pitch/roll reached
+#   telemetry.jsonl -- and that is exactly the channel known_issue #184 names as the
+#   place a wall contact would show. acc_x/acc_y/acc_z are now written per step.
+#   The stamp stood at 3.3 until 03.09.2026; the change itself dates from 30.08.
 __logbook__ = 29          # mh-logbuch module entry
 __status__  = "active"     # active | veraltet | neu
 
@@ -434,31 +442,19 @@ def _snn_step(brain, snn, out_ids, snn_state: dict,
     """
     import numpy as np
     import torch
-    from src.body.mujoco_creature import decode_motor_spikes
+    from src.brain.snn_io import (encode_hardware_bittle, decode_push_pull,
+                                  upright_hw, ramp as _io_ramp)
 
     yaw_deg, pitch_deg, roll_deg = imu_ypr
     step = snn_state.get("step", 0)
     dt   = snn_state.get("dt", 0.2)
 
-    # 1. Encode 19 sensor channels (same layout as Cerebellum mossy fibers)
-    n = snn.config.n_neurons
-    snn_input = torch.zeros(n)
-    for i, j in enumerate(joints_rad[:8]):
-        snn_input[i] = max(0.0, min(1.0, float(j) / math.pi + 0.5))
-    snn_input[8]  = math.sin(2 * math.pi * cpg_phase)
-    snn_input[9]  = math.cos(2 * math.pi * cpg_phase)
-    snn_input[10] = max(-1.0, min(1.0, pitch_deg / 90.0))
-    snn_input[11] = max(-1.0, min(1.0, roll_deg  / 90.0))
-    snn_input[12] = max(-1.0, min(1.0, yaw_deg   / 180.0))
-    upright = 1.0 - min(1.0, (abs(pitch_deg) + abs(roll_deg)) / 90.0)
-    snn_input[13] = upright
-
-    # Tonic background current on hidden neurons (matches mujoco_creature.py)
-    tonic = getattr(snn, '_hidden_tonic_current', 0.0)
-    if tonic > 0:
-        hid_pop = snn.populations.get('hidden')
-        if hid_pop is not None:
-            snn_input[hid_pop] += tonic
+    # 1. Encode 19 sensor channels -- shared with the simulator (snn_io, #318)
+    snn_input = encode_hardware_bittle(
+        snn, joints_rad,
+        math.sin(2 * math.pi * cpg_phase), math.cos(2 * math.pi * cpg_phase),
+        pitch_deg, roll_deg, yaw_deg, tonic_default=0.0)
+    upright = upright_hw(pitch_deg, roll_deg)
 
     # 2. Run substeps, accumulate output spikes
     out_spikes = torch.zeros(len(out_ids))
@@ -468,8 +464,8 @@ def _snn_step(brain, snn, out_ids, snn_state: dict,
         out_spikes += last_spikes[out_ids].float()
 
     # 3. Decode output spikes → motor corrections with ramp blend
-    raw = decode_motor_spikes(out_spikes, n_per_joint=2, substeps=_SNN_SUBSTEPS)
-    ramp = min(1.0, step / max(1, _SNN_RAMP_STEPS))
+    raw = decode_push_pull(out_spikes, n_per_joint=2, substeps=_SNN_SUBSTEPS)
+    ramp = _io_ramp(step=step, ramp_steps=_SNN_RAMP_STEPS)
     corrections = np.array(raw, dtype=np.float32) * ramp * _SNN_MAX_CORR
 
     # 4. Vestibular discomfort: penalty for yaw_rate + body tilt
@@ -533,6 +529,13 @@ def run_gait_loop(bot, gait_name: str, duration: float, keep_balance: bool,
         print("  Disabling balance (gb) ...")
         bot.send_commands(["gb"])
 
+    # Arm the IMU the same way the standalone read path does: 'gP' first, then
+    # 'gp' per sample. Without the 'gP' the loop asked for values that were
+    # never armed -- a 20 s run on 30.08.2026 logged 137 gait steps and ZERO IMU
+    # samples, while the standalone path returned 9 of 10 in the same session.
+    print("  Arming IMU (gP) ...")
+    bot.send_commands(["gP"])
+
     # --- SNN setup (locomotion learner + drives) ---
     snn_brain, snn_ctrl, snn_out_ids = None, None, None
     snn_state = {}
@@ -589,6 +592,13 @@ def run_gait_loop(bot, gait_name: str, duration: float, keep_balance: bool,
     yaw_error = 0.0
     t_last_imu = None
     last_imu_ypr = (0.0, 0.0, 0.0)  # (yaw, pitch, roll) — updated on every IMU read
+    # Acceleration was parsed from every MCU: line and then thrown away: only
+    # yaw/pitch/roll reached the telemetry. That is the one channel #184 names as
+    # the place a wall contact would show -- "the servos keep stepping, but the
+    # linear acceleration collapses, visible only in the accelerometer". A first
+    # hardware wall run on 30.08.2026 was therefore unusable for the question it
+    # was recorded to answer.
+    last_imu_acc = (0.0, 0.0, 0.0)  # (ax, ay, az) in the firmware's units
 
     step = 0
     imu_count = 0
@@ -688,10 +698,17 @@ def run_gait_loop(bot, gait_name: str, duration: float, keep_balance: bool,
 
             bot.send_commands(cmds, settle=0.0)
 
-            # IMU every 5th step; update PID state when pid active.
+            # IMU EVERY step, as in the simulator. The firmware's print6Axis has
+            # a 200 ms rate limit and the loop runs at about 5 Hz (200 ms per
+            # step), so one read per step sits exactly at that limit -- reading
+            # every 5th step threw away four fifths of the available data and
+            # left one sample per second, too coarse to resolve a wall contact.
+            # Timeout 1.2 s, not 0.3: the measured WebSocket round trip on this
+            # link ranges from under 1 ms to over 600 ms, so a 0.3 s budget
+            # expires on a large share of reads and the sample is discarded.
             imu_str = "---"
-            if step % 5 == 0:
-                imu_results = bot.send_commands(["gp"], settle=0.0, timeout=0.3)
+            if True:
+                imu_results = bot.send_commands(["gp"], settle=0.0, timeout=1.2)
                 for chunk in imu_results:
                     parsed = parse_imu(chunk)
                     if parsed:
@@ -700,6 +717,7 @@ def run_gait_loop(bot, gait_name: str, duration: float, keep_balance: bool,
                             imu_str = (f"ypr {vals[3]:>6.1f} {vals[4]:>6.1f}"
                                        f" {vals[5]:>6.1f}")
                             last_imu_ypr = (vals[3], vals[4], vals[5])
+                            last_imu_acc = (vals[0], vals[1], vals[2])
                             if yaw_pid:
                                 yaw_now = vals[3]
                                 t_now = time.time()
@@ -784,6 +802,8 @@ def run_gait_loop(bot, gait_name: str, duration: float, keep_balance: bool,
                         "ms": elapsed_ms,
                         "yaw": last_imu_ypr[0], "pitch": last_imu_ypr[1],
                         "roll": last_imu_ypr[2],
+                        "acc_x": last_imu_acc[0], "acc_y": last_imu_acc[1],
+                        "acc_z": last_imu_acc[2],
                         "cmd": cmds[-1] if cmds else "",
                         "steering": round(steering, 4),
                         "snn_corr": round(snn_max_corr, 4) if use_snn else 0.0,

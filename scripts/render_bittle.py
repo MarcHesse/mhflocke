@@ -438,6 +438,18 @@ def main():
         if 5 < ox < mm-5 and 5 < oy < mm-5:
             mm_draw.ellipse([ox-3, oy-3, ox+3, oy+3], fill=(100, 100, 100, 200))
 
+        # The wall (06.09.2026). It was missing entirely: the map drew grid, origin,
+        # trail, scents and the robot, but not the one object the robot was avoiding,
+        # so an avoidance run looked like a trail wandering through empty space. The
+        # distance is already known here -- the same _wall_d used to inject the wall
+        # into the 3D scene. Face is at distance - 0.10, matching _WALL_FACE_X in
+        # train_baby.py.
+        if _scene_has_wall:
+            _wf_x = _wall_d - 0.10
+            _wpx, _ = w2p(_wf_x, _bbox_cy)
+            if 0 <= _wpx < mm:
+                mm_draw.line([(_wpx, 0), (_wpx, mm)], fill=(230, 80, 60, 220), width=2)
+
         # Trail
         trail_step = max(1, len(_trail) // 500)  # Limit points
         for ti in range(0, len(_trail) - 1, trail_step):
@@ -457,9 +469,14 @@ def main():
             ly = stats_now.get(f'scent_{si}_y', None)
             if lx is not None and ly is not None:
                 lpx, lpy = w2p(lx, ly)
-                # Reach radius circle — shows when "found" triggers
+                # Reach radius circle — shows when "found" triggers.
+                # 06.09.2026: only drawn when the circle actually FITS the view. On a
+                # wall run the map spans about a metre while the radius is two, so all
+                # that appeared was a big arc sweeping across the panel with nothing to
+                # do with the wall the robot was avoiding. An arc that cannot be read
+                # as a circle is noise, not information.
                 _reach_px = int(_LIGHT_REACH_RADIUS * s)
-                if _reach_px > 2:
+                if 2 < _reach_px < mm // 2:
                     mm_draw.ellipse([lpx-_reach_px, lpy-_reach_px, lpx+_reach_px, lpy+_reach_px],
                                     outline=(255, 240, 50, 80), width=1)
                 # Light center glow

@@ -38,6 +38,9 @@ class Situation:
     smell_direction: float = 0.0  # angle to strongest scent (-pi..pi)
     sound_intensity: float = 0.0  # 0..1, current sound event strength
     sound_direction: float = 0.0  # angle to sound source (-pi..pi)
+    # Spatial danger (23.08.2026)
+    danger: float = 0.0           # 0..1, remembered/sensed obstacle proximity
+    danger_side: float = 0.0      # -1 left, +1 right, 0 unknown
 
 
 class BehaviorPlanner:
@@ -294,6 +297,40 @@ class BehaviorPlanner:
                     score *= (1.0 + situation.sound_intensity * 2.0)  # Orient toward sound
                 elif beh.name in ('walk', 'trot'):
                     score *= max(0.5, 1.0 - situation.sound_intensity)  # Slow down briefly
+
+            # Spatial danger: an obstacle known or sensed ahead (23.08.2026)
+            # Biology: threat suppresses exploration. A cornered animal does not
+            # sniff or fidget -- exploratory behaviour is among the first things
+            # to go under threat, and locomotion becomes stereotyped and
+            # purposeful. Sokolov 1963 on the orienting response; the same
+            # competition Tinbergen describes between drives.
+            #
+            # This channel was MISSING entirely: Situation carried smell and
+            # sound but nothing about obstacles, so the planner could not know a
+            # wall was there. It kept choosing exploration while the spatial map
+            # was signalling danger beside it. Measured consequence (Log #279):
+            # the robot ends up in motor_babbling (amp 0.70, freq 0.50) in front
+            # of the wall, and because gait_blend mixes the turn INTO the stride,
+            # the damped stride damps the turn with it -- 19.9 degrees instead of
+            # the 42.5 the same command produces without drives.
+            if situation.danger > 0.15:
+                _d = min(1.0, situation.danger)
+                if beh.name in ('motor_babbling', 'sniff', 'look_around',
+                                'rest', 'mark'):
+                    # Exploration and comfort give way to the obstacle.
+                    score *= max(0.05, 1.0 - _d * 1.5)
+                elif beh.name in ('walk', 'trot'):
+                    # Purposeful locomotion is what carries a turn -- but only
+                    # a mild preference. A first attempt used 1 + d*2.0 and made
+                    # things worse: the robot drove harder INTO the wall and
+                    # spent 71% of the run on the floor (v043_1787499643_10504,
+                    # 23.08.2026). Threat does not mean run faster.
+                    score *= (1.0 + _d * 0.5)
+                elif beh.name == 'alert':
+                    # Orienting to the obstacle first is what an animal does:
+                    # stop, look, then move. Weighted above locomotion so the
+                    # body settles before it turns.
+                    score *= (1.0 + _d * 1.2)
 
             # Alert suppression during stable locomotion WITHOUT sound stimulus.
             # Biology: a walking animal doesn't freeze-alert without cause.

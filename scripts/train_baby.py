@@ -55,7 +55,30 @@ Usage:
 Author: MH-FLOCKE Level 15 v0.4.3
 """
 
-__version__ = "0.8.3"     # module version (MAJOR.MINOR); Baby-KI trainer
+__version__ = "0.8.9"     # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+#   0.8.9 (10.10.2026): --input-encoding {gauss,linear} and --snn-decoder {step,ema}
+#   (#312), defaults gauss/step = off, bit-identical. Applied in the Bittle block next
+#   to motor_scale. 11.10.2026: --snn-motor-path {off,add} + --snn-motor-weight (#318),
+#   default off; FLOG field asym_rstdp (R-STDP part, after motor_scale);
+#   --synaptic-scaling (motor_hidden -> output after each R-STDP step), default off;
+#   --symmetric-output-init (input/granule -> output sums equalised per mirror pair
+#   at start, src/brain/output_symmetry.py), default off;
+#   --snn-io {sim,hardware} + --snn-io-ramp-s: SNN input/output exactly like the
+#   Bittle bridge via src/brain/snn_io.py (shared code), default sim;
+#   --cb-leg-map {legacy,bittle} + --cb-cf-sign: climbing-fibre joint mapping of
+#   the cerebellum (#323), default legacy. Dense FLOG frames carry cb_corr and
+#   rstdp_corr (per-joint corrections, instrumentation only, #324).
+#   MINOR rises only when robot behaviour changes or a flag goes live (0.8.6 = BACKUP
+#   state, 0.8.7 = honest forward velocity behind --honest-velocity, 0.8.8 = honest
+#   map behind --honest-map (#301 B1 / #303) and the dropped rangefinder behind
+#   --honest-obstacle (#301 A3); both default off, so off = bit-identical). PATCH is
+#   for instrumentation with no behavioural effect: 0.8.6.1 honest stuck trigger,
+#   .2 baseline warm-up, .3 phase-locked thrust + wall-contact truth, .4 joint
+#   tracking error, .5 its actuator mapping, .8.8.1 the Nav2-pattern blocked detector
+#   (#304, logged only, never steers). 1.0 stays reserved for the finished system.
+#   NOTE (03.09.2026): the stamp had stood at 0.8.7 while the file already carried
+#   two "v0.8.8" comments in the body (ACC_BASE_WARM warm-up, coord buffer computed
+#   always). 0.8.8 is therefore adopted, not invented.
 __logbook__ = 63          # mh-logbuch module entry
 __status__  = "active"     # active | veraltet | neu
 
@@ -415,6 +438,166 @@ def patch_xml_timestep(xml_path, new_timestep=0.005):
     return re.sub(r'timestep="[0-9.]+"', f'timestep="{new_timestep}"', xml)
 
 
+def inject_head_sensor(scene_xml, scene_path, pid, mass=0.010,
+                       pos=(0.0330, 0.0084, 0.0049), site_name='us_mount'):
+    """Mount an ultrasonic rangefinder on the front of the head.
+
+    Marc's Bittle carries a Petoi RUS-04 on the head with the neck servo unplugged
+    and the head mechanically fixed. That is a modification of ONE robot, so it
+    must not reach creatures/bittle/bittle.xml, which is shared with the public
+    bittle-mujoco repo and has to keep describing a stock Bittle X.
+
+    Unlike the neck lock this cannot be a patch on the loaded model: sites and
+    sensors have to exist at compile time. And it cannot be a patch on the scene
+    string either, because scene_mhflocke.xml only <include>s bittle.xml -- the
+    head body is not in the string. So: patch a temp COPY of bittle.xml, point the
+    include at it, and let the caller delete both temp files.
+
+    Geometry, measured with scripts/measure_head_mount.py and probe_head_wall.py at
+    neck angle 0:
+      - the head's collision mesh reaches 96.0 mm ahead of the TORSO origin, and
+        the head body origin sits 55.7 mm ahead of it, so the front of the head is
+        at head-local x = +40.3 mm. That is where the sensor goes.
+      - do NOT use the 55.8 mm that geom_aabb reports for the same face. That box
+        is axis-aligned in the geom's local frame and overstates the reach by
+        15.5 mm (LESSONS_LEARNED 32). Placing the site there floats it in the air
+        in front of the snout, and every reading comes back 15 mm too short.
+      - at neck 0 the head frame is exactly the identity, so head-local +X is world
+        forward and the site's zaxis is (1, 0, 0). Verified level to 0.00 deg.
+      - default y = +17.2 mm puts the sensor on the BODY centreline. The head's
+        bounding box is not symmetric (local y from -22.1 to +38.9), so its centre
+        would sit 26 mm off. For a beam under 15 degrees that difference is
+        irrelevant, but the choice should be deliberate rather than accidental.
+
+    THE NECK MUST BE LOCKED for any of this to mean anything. Free, the head sits
+    at -0.48 rad, which points the beam 23.7 degrees off the body axis.
+
+    The mass rides on its own massless-geom child body at the mount point rather
+    than being added to the head's inertial, which sits at the head origin 56 mm
+    further back. No joint, so no new DOF and no qpos shift.
+
+    KNOWN DIVERGENCE FROM THE REAL SENSOR, deliberately not modelled here:
+      - MuJoCo's rangefinder is a single ray. The RUS-04 returns the nearest echo
+        within a cone of about 15 degrees, so it sees thin obstacles a ray misses.
+        The simulation is therefore the more BLIND of the two.
+      - A real ultrasonic sensor loses the echo on surfaces angled beyond roughly
+        30 degrees and reports maximum range instead of a wall. A ray always hits.
+      Both belong with the --honest-* family (#301) rather than in this function.
+
+    Returns (patched_scene_xml, temp_bittle_path).
+    """
+    import re   # imported locally, matching the two functions above
+
+    m = re.search(r'<include\s+file="([^"]*bittle\.xml)"\s*/>', scene_xml)
+    if not m:
+        raise RuntimeError('inject_head_sensor: no <include ... bittle.xml> in the scene')
+    inc_rel = m.group(1)
+    scene_dir = os.path.dirname(scene_path)
+    bittle_path = os.path.join(scene_dir, inc_rel)
+    with open(bittle_path, encoding='utf-8') as f:
+        bittle = f.read()
+
+    # A thin box, 40 x 20 x 15 mm, is close enough to an RUS-04 board with its
+    # bracket. Point masses with 1e-9 inertia and 10 g are numerically unpleasant.
+    ix = mass / 12.0 * (0.020 ** 2 + 0.015 ** 2)
+    iy = mass / 12.0 * (0.040 ** 2 + 0.015 ** 2)
+    iz = mass / 12.0 * (0.040 ** 2 + 0.020 ** 2)
+
+    anchor = ('<geom pos="-0.055711 0.017155 -0.060327" type="mesh" mesh="head__1"'
+              ' class="collision"/>')
+    if bittle.count(anchor) != 1:
+        raise RuntimeError('inject_head_sensor: head collision geom not found exactly once '
+                           '-- has bittle.xml changed?')
+    block = (anchor + '\n'
+             f'              <body name="us_sensor" pos="{pos[0]:.6f} {pos[1]:.6f} {pos[2]:.6f}">\n'
+             f'                <inertial pos="0 0 0" mass="{mass}"'
+             f' diaginertia="{ix:.4e} {iy:.4e} {iz:.4e}"/>\n'
+             f'                <geom name="us_body" type="box" size="0.0050 0.0200 0.0110"'
+             f' pos="0 0 0" class="visual" rgba="0.15 0.15 0.18 1"/>\n'
+             f'                <geom name="us_eye_l" type="cylinder" size="0.0080 0.0035"'
+             f' pos="0.0035 0.0085 0" euler="0 1.5708 0" class="visual"'
+             f' rgba="0.75 0.75 0.78 1"/>\n'
+             f'                <geom name="us_eye_r" type="cylinder" size="0.0080 0.0035"'
+             f' pos="0.0035 -0.0085 0" euler="0 1.5708 0" class="visual"'
+             f' rgba="0.75 0.75 0.78 1"/>\n'
+             f'                <site name="{site_name}" size="0.002" zaxis="1 0 0"'
+             f' rgba="0.9 0.2 0.2 1"/>\n'
+             f'              </body>')
+    bittle = bittle.replace(anchor, block)
+
+    if '</sensor>' not in bittle:
+        raise RuntimeError('inject_head_sensor: no <sensor> section in bittle.xml')
+    bittle = bittle.replace(
+        '</sensor>',
+        f'    <rangefinder name="ultrasonic" site="{site_name}"/>\n  </sensor>', 1)
+
+    tmp_name = f'_train_temp_bittle_{pid}.xml'
+    tmp_path = os.path.join(os.path.dirname(bittle_path), tmp_name)
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        f.write(bittle)
+
+    # Rewrite the include to the temp copy, keeping whatever relative prefix the
+    # original had.
+    inc_dir = os.path.dirname(inc_rel)
+    new_rel = (inc_dir + '/' + tmp_name) if inc_dir else tmp_name
+    scene_xml = scene_xml.replace(m.group(0), f'<include file="{new_rel}"/>')
+    return scene_xml, tmp_path
+
+
+def lock_neck_joint(model, data, angle=0.0):
+    """Freeze neck_joint at `angle` in the LOADED model. Marc's Bittle has the neck
+    servo disconnected, so the head is mechanically fixed; the stock model lets it
+    swing within +-0.5 rad.
+
+    This is a HARDWARE MODIFICATION of one specific robot, not a model fix, so it
+    never touches creatures/bittle/bittle.xml -- that file is shared with the
+    public bittle-mujoco repo and must keep describing a stock Bittle X. Same
+    approach as --joint-range: patch the loaded model, leave the XML alone.
+
+    NOT done as an XML string patch, for a concrete reason: scene_mhflocke.xml
+    only <include>s bittle.xml, so neither the joint nor the keyframe appears in
+    the string the trainer patches.
+
+    Three edits, all needed:
+      1. jnt_range -> [angle, angle], so the limit constraint pins the joint.
+      2. The stand keyframe's neck value -> angle. It ships at -0.48 rad, close to
+         the -0.5 limit, which cocks the head about 27 degrees to one side. Left
+         alone, every keyframe reset would place the joint outside the new range.
+      3. qpos of the live state, for the same reason.
+
+    The DOF is kept rather than removed: dropping it would shorten qpos by one and
+    shift every index behind it, and qpos offsets are assumed in several places.
+
+    Measured consequence at angle 0 (scripts/probe_head_wall.py): the head reaches
+    96.0 mm ahead of the torso origin instead of 102.0 mm at the shipped keyframe
+    value, so a head-on stop moves from torso x 0.148 to 0.154. Physics change,
+    needs its own baseline.
+
+    Returns the joint's qpos address. Raises RuntimeError if the joint is absent --
+    a silent no-op would look exactly like a working lock.
+    """
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'neck_joint')
+    if jid < 0:
+        raise RuntimeError('lock_neck_joint: neck_joint not in model')
+    lo, hi = float(model.jnt_range[jid][0]), float(model.jnt_range[jid][1])
+    if not (lo - 1e-9 <= angle <= hi + 1e-9):
+        raise RuntimeError(f'lock_neck_joint: angle {angle} outside limits {lo}..{hi}')
+
+    qadr = int(model.jnt_qposadr[jid])
+    shipped = float(model.key_qpos[0, qadr]) if model.nkey > 0 else float('nan')
+
+    model.jnt_range[jid] = [angle, angle]
+    model.jnt_limited[jid] = 1
+    for k in range(model.nkey):
+        model.key_qpos[k, qadr] = angle
+    data.qpos[qadr] = angle
+    mujoco.mj_forward(model, data)
+
+    print(f'  Neck locked at {angle:+.3f} rad (was free {lo:+.2f}..{hi:+.2f},'
+          f' keyframe shipped {shipped:+.3f}) -- hardware mod, XML untouched')
+    return qadr
+
+
 class CompetenceGate:
     """Competence-gated CPG->Actor handoff. Resolves Issue #45.
     
@@ -555,6 +738,157 @@ def main():
                         help='Run-and-Tumble: committed turn steering magnitude during TUMBLE (kwkL strength, default 1.0).')
     parser.add_argument('--imu-ob-block-on', type=float, default=0.45,
                         help='Run-and-Tumble: block_aversion at a SNIFF above which the robot tumbles (default 0.45).')
+    parser.add_argument('--joint-range', type=float, default=0.0,
+                        help='TEST HOOK (21.08.2026): widen every hinge JOINT range to '
+                             '+/- this value in radians, plus the matching actuator '
+                             'ctrlrange, patched into the LOADED model in memory. '
+                             'bittle.xml is shared with bittle-mujoco, the Godot viewer '
+                             'and mhflocke, so nothing on disk is touched. '
+                             'WHY: the MJCF gives the shoulders range="-1.5708 1.6" and '
+                             'the knees "-1.22173 1.5708", about +/-90 deg, while '
+                             "OpenCat's own angleLimit table allows -200..80 deg on the "
+                             'front legs and -80..200 on the rear. Measured against the '
+                             'gait tables: vtL (turn in place) has 52 values past the '
+                             'model limit, trF has 12, gpF 29 -- so part of every stride '
+                             'and most of the in-place turn is clipped away before it '
+                             'reaches the joints. The fall-recovery behaviour rc does not '
+                             'work at all under the model limit and works immediately '
+                             'above it. 0.0 = off = bit-identical. Runs using this are NOT '
+                             'comparable to runs without it, and this is a DIAGNOSTIC -- '
+                             'the real fix is measuring the servo range and correcting '
+                             'the MJCF.')
+    parser.add_argument('--foot-torsion', type=float, default=0.0,
+                        help='Test hook (15.08.2026): raise contact condim from 3 to 4 and set '
+                             'torsional friction to this value, patched into the LOADED model in '
+                             'memory. bittle.xml is shared with bittle-mujoco, the Godot viewer and '
+                             'mhflocke, so nothing on disk is touched. Under condim=3 MuJoCo ignores '
+                             'torsional friction entirely, so a trot can only turn via asymmetric '
+                             'stride length -- a candidate for the 34 deg heading ceiling. Try 0.2. '
+                             '0.0 = off = bit-identical. Runs using this are NOT comparable to runs '
+                             'without it.')
+    parser.add_argument('--imu-ob-side', type=str, default='fixed',
+                        choices=['fixed', 'danger'],
+                        help="Run-and-Tumble: WHICH WAY the committed tumble turns (Log #270). "
+                             "'fixed' = the original constant gain, always the same direction "
+                             "regardless of where the wall is. 'danger' = latch the geometric "
+                             "evasion side (_danger_side) at tumble start, so the state machine "
+                             "and the geometry add instead of cancelling. Evidence for the "
+                             "change: under 'fixed', danger_steer opposed ob_steer in 90.8%% of "
+                             "tumble frames, and removing danger_steer made the heading WORSE "
+                             "(32.1 -> 17.4 deg) while tripling the summed command -- the "
+                             "constant direction was wrong and danger_steer was correcting it. "
+                             "Needs --danger-steer-weight > 0 to have a side to read. Default "
+                             "'fixed' keeps earlier runs bit-identical.")
+    parser.add_argument('--imu-ob-reverse', type=str, default='on',
+                        choices=['on', 'off', 'signed', 'inplace', 'backgait'],
+                        help="Run-and-Tumble: what the gait does during TUMBLE (Log #267/#269). "
+                             "'on' = original, freq_scale flipped negative to unjam (kbk). "
+                             "'signed' = same, plus mirrored steering. BOTH are refuted: playing "
+                             "the turn table backwards produces almost NO rotation either way "
+                             "(5.3 and 6.7 deg against 32.1 deg for 'off'), because a backwards "
+                             "wkL is not a turn. "
+                             "'off' = leave the gait alone; best measured so far. "
+                             "'inplace' = switch the gait to vtF for the tumble, so gait_blend "
+                             "reaches vtL -- OpenCat's turn-on-the-spot table. No forward thrust, "
+                             "hence no restoring moment from the wall. "
+                             "'backgait' = switch to bkF, so gait_blend reaches bkL -- OpenCat's "
+                             "own backing-up-while-turning table, which is what 'back off and turn "
+                             "away' actually means. Default 'on' keeps earlier runs bit-identical.")
+    parser.add_argument('--honest-obstacle', action='store_true',
+                        help='Sim-to-real (#301 A3): drop the rangefinder. '
+                             'sensor_data["obstacle_distance"] is computed from the known wall '
+                             'geometry and feeds both the cerebellar climbing-fibre path and a '
+                             'reward of -15 below 0.15 m, graded out to 0.30 m. A hardware Bittle '
+                             'has no distance sensor at all -- this channel never fires on it. '
+                             'With the flag the value is forced to -1 (nothing measured), which '
+                             'also removes the reward, because the reward is gated on it. '
+                             'Expect the robot to walk into the wall: today it keeps 0.18 m away '
+                             'from a face at 0.25 m and logs zero contact frames, which is why '
+                             'the blocked detector had nothing to detect. OFF = bit-identical.')
+    parser.add_argument('--honest-block-radius', type=float, default=0.02,
+                        help='Blocked detector (#304), Nav2 SimpleProgressChecker pattern: the '
+                             'minimum distance the robot must cover to count as progressing (m), '
+                             'measured on its OWN map position, not the truth. Nav2 ships 0.5 m '
+                             'in 10 s for wheeled robots; the Bittle covers about 0.01 m/s, so '
+                             '0.02 m in 10 s is the equivalent scale.')
+    parser.add_argument('--honest-block-seconds', type=float, default=10.0,
+                        help='Blocked detector: time allowed to cover that distance before the '
+                             'robot counts as stuck. Larger gives slow manoeuvres more room but '
+                             'delays detection; smaller catches it sooner but interrupts valid '
+                             'slow movement.')
+    parser.add_argument('--honest-block-angle', type=float, default=0.35,
+                        help='Blocked detector: rotation that also counts as progress (rad, '
+                             'about 20 deg). From Nav2 PoseProgressChecker. Without it a robot '
+                             'turning in place counts as stuck -- which the Bittle does often.')
+    parser.add_argument('--honest-block-cycles', type=float, default=4.0,
+                        help='Blocked detector (#304): window length in GAIT CYCLES over which '
+                             'to compare the distance the robot believes it covered against the '
+                             'distance the gait commanded. In cycles, not steps, because the '
+                             'cycle lasts 591 steps in one run and 617 in another, so a fixed '
+                             'step count measures different amounts of locomotion. Validated at '
+                             '2 and 4 cycles on two configurations: hit rates 85.2 / 84.1 and '
+                             '39.3 / 98.7 percent at a 10 percent false-positive rate, null test '
+                             'p95 around 11-14, offset test decaying to zero beyond the window. '
+                             '4 cycles is the more robust of the two.')
+    parser.add_argument('--honest-block-ratio', type=float, default=0.35,
+                        help='Blocked detector: believed distance over commanded distance below '
+                             'which the window counts as blocked. Not calibrated from a sweep '
+                             'yet -- the validation used a percentile threshold per run, which a '
+                             'live robot cannot do. Start here and measure.')
+    parser.add_argument('--honest-map', action='store_true',
+                        help='Sim-to-real (#301 B1): advance the SpatialMap from estimated '
+                             'motion instead of qpos. Two replacements, because the map needs '
+                             'both: the forward step becomes the leg-odometry estimate, and the '
+                             'heading becomes the INTEGRATED yaw rate from the IMU instead of the '
+                             'quaternion. Yaw integration drifts and has no absolute reference on '
+                             'a magnetometer-less IMU -- that drift is the point, it is what '
+                             'brain_pos_error is supposed to measure. Today the map is fed the '
+                             'truth, so the error compares the truth with itself and stays small. '
+                             'Both headings are always logged (yaw_true, yaw_est). OFF = '
+                             'bit-identical.')
+    parser.add_argument('--honest-velocity', action='store_true',
+                        help='Sim-to-real (#301 A1): feed the brain an ESTIMATED forward '
+                             'velocity from leg odometry instead of the true one from qpos. '
+                             'vel_mps is the root privileged input -- it reaches the SNN as a '
+                             'sensor channel, the competence gate, the stuck detector and the '
+                             'reward. The estimate is stride(cpg_weight) x gait cycles per '
+                             'second: the controller knows its own phase and weight, and the '
+                             'stride is calibrated once and stored, as it would be on hardware. '
+                             'Both values are ALWAYS logged (vel_mps, vel_est), so any run shows '
+                             'the error. OFF = bit-identical.')
+    parser.add_argument('--stride-mm', type=float, default=15.7,
+                        help='Leg odometry: stride per gait cycle at CPG weight 0, in mm. '
+                             'Measured 44.45 mm at weight 0.40 and 80.34 mm at 0.90, which gives '
+                             '15.7 + 71.8 x weight. Two points define a line, so this is a '
+                             'starting value, not a settled constant.')
+    parser.add_argument('--stride-mm-per-weight', type=float, default=71.8,
+                        help='Leg odometry: additional stride per unit of CPG weight, in mm. '
+                             'The actor damps the CPG, so the stride follows the weight.')
+    parser.add_argument('--honest-odometry', action='store_true',
+                        help='Sim-to-real honesty (#298): drive the wall-memory landmark from '
+                             'IMU-only signals instead of privileged sim state. Replaces the '
+                             '_stuck_truth trigger (windowed qpos displacement) with a collapse of '
+                             'the gravity-removed accelerometer energy while the gait is driving, '
+                             'and drops the _at_wall_zone guard, which tests cur_x against the '
+                             'known wall coordinate and has no hardware equivalent. OFF = '
+                             'bit-identical. The honest trigger is ALWAYS computed and logged as '
+                             'stuck_honest, so a default-off run already shows how well it tracks '
+                             'the privileged one.')
+    parser.add_argument('--honest-stuck-frac', type=float, default=0.5,
+                        help='Honest stuck trigger: fraction of the running baseline that the '
+                             'dynamic accelerometer energy must fall below to count as contact. '
+                             'Relative, not absolute, because the units depend on gait and scale.')
+    parser.add_argument('--imu-ob-backup', type=int, default=0,
+                        help='Run-and-Tumble: number of steps to BACK OFF (bkF, no steering) '
+                             'between SNIFF and TUMBLE. 0 = off = bit-identical (original '
+                             'SNIFF -> TUMBLE). Measured 28.08.2026: the front chassis geom '
+                             '(front__1, x=+0.0617) touches the wall while the torso origin is '
+                             'still 6.3 cm short, so the robot is pinned and cannot rotate -- the '
+                             'heading stalls at 35.5 deg. Rotating the front corner clear needs '
+                             'roughly 10 mm of clearance. --imu-ob-reverse already reverses DURING '
+                             'the tumble, but only for imu_ob_tumble steps (default 40), which is '
+                             'about a millimetre. This separates the two: back off first, with its '
+                             'own duration, then turn.')
     parser.add_argument('--wall-memory-weight', type=float, default=0.0,
                         help='Task #84 step 2: weight of the anticipatory boundary-aversion term '
                              'added to block_aversion when near a remembered DANGER landmark (the '
@@ -628,6 +962,47 @@ def main():
     parser.add_argument('--wall-distance', type=float, default=0.0,
                         help='Override wall X distance in meters when scene contains a wall '
                              '(0.0 = use scene default 0.8/1.5/3.0). Used for the stuck/wall test.')
+    parser.add_argument('--ob-source', dest='ob_source', choices=('imu', 'rangefinder'),
+                        default='imu',
+                        help='What triggers a TUMBLE at a SNIFF. "imu" (default) = the block '
+                             'variance, as measured in #267/#269/#270 -- bit-identical to '
+                             'earlier runs. "rangefinder" = the real distance from the head '
+                             'sensor (#311), which needs --head-sensor. The rest of the cycle '
+                             'is unchanged either way.')
+    parser.add_argument('--ob-range-on', dest='ob_range_on', type=float, default=0.20,
+                        help='With --ob-source rangefinder: distance in metres at or below '
+                             'which a SNIFF commits to a turn (default 0.20). For scale: the '
+                             'sensor sits at the tip of the snout, so this is clearance ahead '
+                             'of the nose, and the wall penalty starts at 0.15.')
+    parser.add_argument('--keep-patched-xml', dest='keep_patched_xml', action='store_true',
+                        help='Do not delete the temporary patched model files at the end '
+                             'of the run. Needed for rendering: the ultrasonic sensor and '
+                             'the fixed neck exist only in the patched copy, so a viewer '
+                             'that builds its rig from the unpatched scene shows a robot '
+                             'without the sensor while the caption says it has one. Point '
+                             'mjcf2rig.py at the kept file instead.')
+    parser.add_argument('--head-sensor', dest='head_sensor', nargs='?', type=float,
+                        const=0.010, default=None,
+                        help='Mount an ultrasonic rangefinder (named "ultrasonic") on the '
+                             'front of the head, with this mass in kg (default 0.010 = the '
+                             'RUS-04 with its bracket). Requires --lock-neck to be '
+                             'meaningful: with a free neck the head sits 23.7 deg off the '
+                             'body axis. Patches a temp copy of bittle.xml; the shared file '
+                             'is untouched.')
+    parser.add_argument('--head-sensor-pos', dest='head_sensor_pos', type=float, nargs=3,
+                        default=[0.0330, 0.0084, 0.0049], metavar=('X', 'Y', 'Z'),
+                        help='Mount point in the head body frame, metres. Default puts the '
+                             'board on the snout: x just behind the front of the head mesh, '
+                             'y and z at the centre of the head\'s own bounding box. Note '
+                             'this is NOT the geom_aabb front face, which overstates the '
+                             'reach by 15.5 mm.')
+    parser.add_argument('--lock-neck', dest='lock_neck', nargs='?', type=float,
+                        const=0.0, default=None,
+                        help='Freeze neck_joint at this angle in rad (default 0.0 = straight '
+                             'ahead) to match the real robot, whose neck servo is '
+                             'disconnected. The stock model leaves the joint free within '
+                             '+-0.5 rad and the stand keyframe sets it to -0.48. Runtime '
+                             'patch only; bittle.xml is untouched. Omit for the stock model.')
     parser.add_argument('--no-wall-reset', dest='no_wall_reset', action='store_true',
                         help='Do not teleport-reset on wall contact (Issue #103) — robot stays '
                              'blocked against the wall. For continuous learning / the wall test.')
@@ -662,6 +1037,127 @@ def main():
     parser.add_argument('--n-hidden', type=int, default=None,
                         help='Number of hidden neurons in SNN. Default: from profile.json or 1000. '
                              'Freenove: 172, Go2: 1000+')
+    parser.add_argument('--input-encoding', choices=['gauss', 'linear'], default='gauss',
+                        help='Input current code for --hardware-sensors (logbook #312). '
+                             'gauss = rate_encode, unchanged default. linear = monotonic current '
+                             'per channel that keeps the sign of the CPG phase and maps joint '
+                             'angles over the actuator range, so the knee no longer clips. '
+                             'Changes what the SNN sees: not comparable to gauss runs.')
+    parser.add_argument('--snn-motor-path', choices=['off', 'add'], default='off',
+                        help='Logbook #318: in simulation the decoded SNN output layer (the '
+                             'pathway R-STDP trains) is passed to the cerebellum and ignored, '
+                             'so it never reached the joints. add = add it to the cerebellar '
+                             'correction before motor_scale, as both hardware bridges do. '
+                             'off = unchanged default.')
+    parser.add_argument('--snn-motor-weight', type=float, default=1.0,
+                        help='Weight of the R-STDP output in --snn-motor-path add.')
+    parser.add_argument('--snn-io', choices=['sim', 'hardware'], default='sim',
+                        help='Logbook #318: hardware = encode the SNN input and decode its '
+                             'output exactly like the Bittle bridge (src/brain/snn_io.py, the '
+                             'same code the bridge calls): commanded joint angles, values as '
+                             'direct current with sign, push-pull per step, ramped in, always '
+                             'added to the joints. Overrides --input-encoding, --snn-decoder and '
+                             '--snn-motor-path. Needs --hardware-sensors. sim = unchanged.')
+    parser.add_argument('--cb-leg-map', choices=['legacy', 'bittle'], default='legacy',
+                        help='Logbook #323: climbing-fibre joint mapping of the cerebellum. '
+                             'legacy = by list position (on the Bittle: roll error -> front/rear '
+                             'shoulders, pitch error -> right/left knees, i.e. each moves the other '
+                             'axis). bittle = roll -> knees right/left, pitch -> knees front/rear, '
+                             'as measured with scripts/probe_joint_to_attitude.py.')
+    parser.add_argument('--cb-output', choices=['legacy', 'pf'], default='legacy',
+                        help='Logbook #324: PkC output to the DCN. legacy = apical + calcium + '
+                             'soma, so every climbing-fibre pulse kicks the joints and the rebound '
+                             'kicks them back (20 Hz). pf = learned parallel-fibre drive only; '
+                             'calcium still gates plasticity.')
+    parser.add_argument('--cb-output-gain', type=float, default=1.0,
+                        help='Logbook #329: multiplies the cerebellar corrections before the '
+                             'clip. With --cb-output pf the learned gait-locked correction '
+                             'plateaus at ~0.0025 rad; 1.0 = unchanged.')
+    parser.add_argument('--cb-highpass-steps', type=float, default=0.0,
+                        help='Logbook #330: subtract a slow moving average (time constant in '
+                             'control steps) from each joint\'s cerebellar correction, so a static '
+                             'offset cannot act; keep it well above the gait period (~480). '
+                             '0 = off.')
+    parser.add_argument('--servo-offset', action='append', default=[], metavar='IDX:DEG',
+                        help='17.10.2026: simulated servo calibration error. Shifts the zero of '
+                             'position actuator IDX by DEG degrees in the MJCF model '
+                             '(actuator_biasprm[0] += kp * rad); commands and joint sensors are '
+                             'unchanged, only the servo holds the wrong angle. Repeatable. '
+                             'Bittle order: 0 RF_sh 1 RF_kn 2 LF_sh 3 LF_kn 4 RR_sh 5 RR_kn '
+                             '6 LR_sh 7 LR_kn.')
+    parser.add_argument('--servo-gain', action='append', default=[], metavar='IDX:FACTOR',
+                        help='17.10.2026: simulated weak servo. Scales the stiffness (kp) of '
+                             'position actuator IDX by FACTOR in the MJCF model (gainprm[0] and '
+                             'biasprm[1]; a servo offset is kept). Repeatable. Bittle order as '
+                             'for --servo-offset.')
+    parser.add_argument('--vestibular-yaw-threshold', type=float, default=0.3,
+                        help='17.10.2026: yaw rate (rad/s) above which vestibular discomfort '
+                             'starts. Default 0.3 (17 deg/s) = unchanged; a drift of ~2.5 deg/s '
+                             '(0.044 rad/s) is invisible to it.')
+    parser.add_argument('--vestibular-yaw-gain', type=float, default=2.0,
+                        help='17.10.2026: discomfort per rad/s above the threshold. Default 2.0.')
+    parser.add_argument('--vestibular-yaw-tau', type=float, default=0.0,
+                        help='17.10.2026: EMA time constant (control steps) of the yaw rate used '
+                             'for vestibular discomfort, so the trot wobble averages out. '
+                             '0 = momentary rate (unchanged).')
+    parser.add_argument('--rstdp-causal', action='store_true',
+                        help='Logbook #339: causal STDP timing in the eligibility '
+                             '(SNNConfig.stdp_causal). Default off = the old, anti-causal sign.')
+    parser.add_argument('--rstdp-w-max', type=float, default=1.0,
+                        help='Logbook #340/#341: bound of R-STDP weights; with '
+                             '--rstdp-w-max-mh-out only on motor_hidden -> output. Default 1.0.')
+    parser.add_argument('--rstdp-w-max-mh-out', action='store_true',
+                        help='apply --rstdp-w-max only to motor_hidden -> output (#341)')
+    parser.add_argument('--mh-tonic', type=float, default=0.0,
+                        help='Logbook #341 (--snn-io hardware): constant current on '
+                             'motor_hidden; 0.5 gives ~1.5 %% activity. Default 0.')
+    parser.add_argument('--snn-io-full-scale', type=float, default=1.0,
+                        help='Logbook #341 (--snn-io hardware): spike fraction per substep '
+                             'that counts as full correction in the push-pull decoder; 0.2 = '
+                             'reachable for Izhikevich. Default 1.0 = unchanged.')
+    parser.add_argument('--cb-attitude-only', action='store_true',
+                        help='Logbook #333 (requires --cb-leg-map bittle): climbing fibres only '
+                             'from attitude errors (roll, pitch, lateral, vestibular, height); '
+                             'forward-model, yaw, velocity and obstacle CF off; cerebellar '
+                             'corrections only on the knees.')
+    parser.add_argument('--cb-cf-sign', type=float, choices=[1.0, -1.0], default=1.0,
+                        help='--cb-leg-map bittle: which way a climbing fibre turns into a joint '
+                             'correction is tested, not derived; +1 or -1.')
+    parser.add_argument('--snn-io-encoding', choices=['raw', 'unsigned', 'onoff'], default='raw',
+                        help='--snn-io hardware: input code. raw = exactly the bridge. unsigned = '
+                             'every channel in [0, 1] (signed phase/IMU via (v+1)/2, joints over '
+                             '+-2.6 rad), logbook #322. onoff = rest is silence, positive halves '
+                             'on channels 8-12, negative halves on the empty channels 14-18 '
+                             '(snn_io.encode_onoff_bittle, logbook #325).')
+    parser.add_argument('--snn-io-gain', type=float, default=1.0,
+                        help='--snn-io-encoding unsigned/onoff: current gain on all channels '
+                             '(1.0 = bridge scale).')
+    parser.add_argument('--snn-io-ramp-s', type=float, default=40.0,
+                        help='--snn-io hardware: seconds of body time until the SNN correction '
+                             'reaches full size (bridge: 200 steps at ~5 Hz = ~40 s).')
+    parser.add_argument('--symmetric-output-init', action='store_true',
+                        help='Logbook #318: at start, equalise the summed excitatory and '
+                             'inhibitory weights from input and granule cells into mirrored '
+                             'output neurons (bilateral joint pairs). Both projections are '
+                             'protected from R-STDP, so their birth asymmetry otherwise stays '
+                             'for the whole run. Default off.')
+    parser.add_argument('--synaptic-scaling', action='store_true',
+                        help='Logbook #318: after each R-STDP step, scale the summed '
+                             'excitatory and the summed inhibitory input from motor_hidden '
+                             'to every output neuron to a common target (Turrigiano-type '
+                             'homeostatic scaling). Stops R-STDP from pulling mirror-pair '
+                             'outputs apart; relative weights are kept. Default off.')
+    parser.add_argument('--snn-decoder', choices=['step', 'ema'], default='step',
+                        help='SNN motor readout (logbook #312). step = push-pull of one control '
+                             'step divided by substeps, unchanged default (needs 1000 Hz for '
+                             'ctrl=1). ema = moving average over --snn-decoder-tau control steps, '
+                             'divided by --snn-decoder-rref. Changes the SNN authority on the '
+                             'joints: not comparable to step runs.')
+    parser.add_argument('--snn-decoder-tau', type=float, default=30.0,
+                        help='EMA time constant of --snn-decoder ema, in control steps.')
+    parser.add_argument('--snn-decoder-rref', type=float, default=0.05,
+                        help='Reference rate (spikes per neuron per substep) that maps to '
+                             '|ctrl| = 1 in --snn-decoder ema.')
     parser.add_argument('--hardware-sensors', action='store_true',
                         help='Use hardware-matched sensor encoding (Bridge v2.5 layout). '
                              'Only channels available on real hardware: 12 servo + 2 CPG + 4 IMU. '
@@ -686,6 +1182,15 @@ def main():
                              'bridge with balance OFF (gb). A/B control for the '
                              'sim ~38deg roll vs hardware ~10deg roll gap '
                              '(Task #51, known_issue #60).')
+    parser.add_argument('--no-bilateral-symmetry', dest='no_bilateral_symmetry',
+                        action='store_true',
+                        help='Do not average MH->Output weights between bilateral leg '
+                             'pairs at init (Issue #145). That averaging was added '
+                             'against drift, but it sets the network\'s starting left/'
+                             'right asymmetry to exactly zero -- and a turn IS that '
+                             'asymmetry. Off = random init kept, so the network has '
+                             'something to amplify. Expect drift to return; the question '
+                             'is how it compares to the steering gained.')
     parser.add_argument('--legacy-cerebellum', action='store_true',
                         help='Disable Izhikevich on cerebellum AND allow R-STDP on '
                              'cerebellar weights. Reproduces v0.4.3 Go2 paper results '
@@ -823,6 +1328,7 @@ def main():
     # Cerebellum mode flags
     _izh_cerebellum = not args.legacy_cerebellum
     _protect_cerebellum = not args.legacy_cerebellum
+    _bilateral_symmetry = not getattr(args, 'no_bilateral_symmetry', False)
     if args.legacy_cerebellum:
         print(f'  Legacy cerebellum: ON (v0.4.3 compat — no Izhikevich, R-STDP on cerebellum)')
 
@@ -874,6 +1380,9 @@ def main():
         hfield_path = os.path.join('output', f'mhflocke_terrain_{_pid}.png')
         os.makedirs('output', exist_ok=True)
         _needs_temp_xml = (terrain_cfg.terrain_type != 'flat') or _scene_has_ball or _scene_has_wall or _scene_has_light
+        _head_sensor_on = getattr(args, 'head_sensor', None) is not None
+        _needs_temp_xml = _needs_temp_xml or _head_sensor_on
+        _temp_bittle = None
         if _needs_temp_xml:
             with open(xml_path, encoding='utf-8') as f:
                 xml_string = f.read()
@@ -891,6 +1400,19 @@ def main():
             if _scene_has_light:
                 xml_string = inject_light(xml_string, pos=(2.0, 0.0, 0.02))
                 print(f'  Light: injected at (2.0, 0.0) — 2m straight ahead')
+            if _head_sensor_on:
+                _hs_mass = float(args.head_sensor)
+                _hs_pos = tuple(float(v) for v in args.head_sensor_pos)
+                xml_string, _temp_bittle = inject_head_sensor(
+                    xml_string, xml_path, _pid, mass=_hs_mass, pos=_hs_pos)
+                print(f'  Head sensor: rangefinder "ultrasonic" at head-local '
+                      f'({_hs_pos[0] * 1000:.1f}, {_hs_pos[1] * 1000:.1f}, '
+                      f'{_hs_pos[2] * 1000:.1f}) mm, {_hs_mass * 1000:.1f} g, '
+                      f'aimed along head +X')
+                if getattr(args, 'lock_neck', None) is None:
+                    print('    WARNING: --lock-neck is OFF. The neck is free and the stand '
+                          'keyframe puts the head 23.7 deg off the body axis, so the beam '
+                          'does not point where you think it does.')
             # Write temp file next to original (so <include> paths resolve)
             temp_xml = os.path.join(os.path.dirname(xml_path), f'_train_temp_{_pid}.xml')
             with open(temp_xml, 'w') as f:
@@ -904,8 +1426,27 @@ def main():
                 no_vision=args.no_vision,
                 profile=profile,
                 izh_cerebellum=_izh_cerebellum,
-                protect_cerebellum=_protect_cerebellum)
-            os.remove(temp_xml)
+                protect_cerebellum=_protect_cerebellum,
+                bilateral_symmetry=_bilateral_symmetry)
+            # Clean up the temp files -- unless --keep-patched-xml is set.
+            # The ultrasonic sensor exists ONLY in this patched copy, so a viewer
+            # that builds its rig from the unpatched scene renders a robot with no
+            # sensor while the caption says it has one (#163, #196). Point
+            # mjcf2rig.py at the kept file to get it into the rig.
+            # The neck lock does NOT need this: it is a patch on the loaded model,
+            # and the neck angle a viewer shows comes from the trace's qpos anyway.
+            if getattr(args, 'keep_patched_xml', False):
+                print(f'  Patched model kept: {temp_xml}')
+                if _temp_bittle:
+                    print(f'  Patched body kept:  {_temp_bittle}')
+                    print('    -> py -3.11 tools/mjcf2rig.py <that file> rig.json')
+            else:
+                os.remove(temp_xml)
+                if _temp_bittle:
+                    try:
+                        os.remove(_temp_bittle)
+                    except OSError:
+                        pass
         else:
             creature = MuJoCoCreatureBuilder.build(
                 genome, world=world, device=device,
@@ -916,7 +1457,8 @@ def main():
                 no_vision=args.no_vision,
                 profile=profile,
                 izh_cerebellum=_izh_cerebellum,
-                protect_cerebellum=_protect_cerebellum)
+                protect_cerebellum=_protect_cerebellum,
+                bilateral_symmetry=_bilateral_symmetry)
             print(f'  Terrain: flat (no heightfield)')
     else:
         # Legacy inline MJCF (dm_quadruped etc.)
@@ -940,7 +1482,8 @@ def main():
             no_vision=args.no_vision,
             profile=profile,
             izh_cerebellum=_izh_cerebellum,
-            protect_cerebellum=_protect_cerebellum)
+            protect_cerebellum=_protect_cerebellum,
+            bilateral_symmetry=_bilateral_symmetry)
     creature.SNN_SUBSTEPS = args.snn_substeps
     # Protect cerebellar populations from CognitiveBrain learning
     # (GrC patterns must stay stable for Marr-Albus learning)
@@ -1069,6 +1612,58 @@ def main():
         print(f'  Position control: CUSTOM PD (torque actuators)')
     if pd_controller:
         creature._pd_controller = pd_controller
+
+    # --- Joint range test hook (21.08.2026) ---
+    # See the flag help: the model's +/-90 deg hinge limits are narrower than the
+    # servo range OpenCat itself assumes, and the gait tables run past them.
+    # Patched in memory only; bittle.xml is shared with three repos.
+    if float(getattr(args, 'joint_range', 0.0)) > 0.0:
+        _jr = float(args.joint_range)
+        _n_hinge = 0
+        for _jid in range(world._model.njnt):
+            if (world._model.jnt_type[_jid] == mujoco.mjtJoint.mjJNT_HINGE
+                    and world._model.jnt_limited[_jid]):
+                world._model.jnt_range[_jid, 0] = -_jr
+                world._model.jnt_range[_jid, 1] = _jr
+                _n_hinge += 1
+        world._model.actuator_ctrlrange[:, 0] = -_jr
+        world._model.actuator_ctrlrange[:, 1] = _jr
+        print(f'  Joint range test: +/-{_jr:.2f} rad on {_n_hinge} hinges '
+              f'+ matching ctrlrange (in-memory only, XML untouched)')
+        print(f'    NOTE: this changes the mechanism, so runs with it are NOT comparable '
+              f'to runs without it.')
+
+    # Neck lock AFTER --joint-range on purpose: that flag widens every limited hinge,
+    # neck_joint included, and would otherwise undo the lock.
+    if getattr(args, 'lock_neck', None) is not None:
+        lock_neck_joint(world._model, world._data, float(args.lock_neck))
+        print(f'    NOTE: this changes the mechanism, so runs with it are NOT comparable '
+              f'to runs without it. Head reach 96.0 mm at 0.0 rad vs 102.0 mm free.')
+
+    # --- Contact torsional friction test hook (15.08.2026) ---
+    # The 34-deg heading ceiling at the wall survived every steering-side change
+    # (strength, sign, direction, contact, gait table, duty cycle). What remains is
+    # the conversion of joint asymmetry into body rotation: asym_mixed holds steady
+    # at ~0.035 through a whole tumble while r(asym, dyaw) is only 0.24.
+    # bittle.xml uses condim="3", under which MuJoCo models NO torsional friction --
+    # the 2nd and 3rd friction values are simply ignored. A trot can then only turn
+    # through asymmetric stride length, never through the stance foot gripping.
+    # This patches the LOADED model in memory instead of the XML, because bittle.xml
+    # is shared with bittle-mujoco, the Godot viewer and mhflocke. Nothing on disk is
+    # touched and no other repo is affected. Off by default -> bit-identical.
+    if float(getattr(args, 'foot_torsion', 0.0)) > 0.0:
+        _n_patched = 0
+        for _g in range(world._model.ngeom):
+            if world._model.geom_contype[_g] == 0 and world._model.geom_conaffinity[_g] == 0:
+                continue                      # visual-only geom
+            if world._model.geom_condim[_g] == 3:
+                world._model.geom_condim[_g] = 4          # 4 = adds torsional friction
+                world._model.geom_friction[_g, 1] = float(args.foot_torsion)
+                _n_patched += 1
+        print(f'  Foot torsion test: condim 3->4 on {_n_patched} collision geoms, '
+              f'torsional friction={args.foot_torsion:.3f} (in-memory only, XML untouched)')
+        print(f'    NOTE: this changes the physics, so runs with it are NOT comparable '
+              f'to the 15.08. series.')
 
     # --- Dynamic reflex scaling based on creature mass ---
     total_mass = sum(world._model.body_mass)
@@ -1210,6 +1805,139 @@ def main():
         # --snn-motor-scale einstellbar, Default unveraendert.
         _ms = getattr(args, 'snn_motor_scale', None)
         _ms = 0.3 if _ms is None else float(_ms)
+        # Input encoding (#312), applied where motor_scale is set. The summary
+        # reports the value the creature actually uses, not the requested one.
+        creature._input_encoding = getattr(args, 'input_encoding', 'gauss')
+        if creature._input_encoding != 'gauss':
+            print(f'  *** INPUT ENCODING: {creature._input_encoding} (logbook #312) -- '
+                  f'NOT comparable to gauss runs ***')
+            if not getattr(creature, '_hardware_sensors', False):
+                print('      WARNING: only the --hardware-sensors path honours it; this run '
+                      'uses the standard sensor path, so it has no effect.')
+        creature._snn_decoder = getattr(args, 'snn_decoder', 'step')
+        creature._snn_decoder_tau = float(getattr(args, 'snn_decoder_tau', 30.0))
+        creature._snn_decoder_rref = float(getattr(args, 'snn_decoder_rref', 0.05))
+        creature._snn_decoder_state = None
+        if creature._snn_decoder != 'step':
+            print(f'  *** SNN DECODER: {creature._snn_decoder} (tau={creature._snn_decoder_tau:g} '
+                  f'steps, r_ref={creature._snn_decoder_rref:g}) (logbook #312) -- '
+                  f'NOT comparable to step runs ***')
+        creature._snn_motor_path = getattr(args, 'snn_motor_path', 'off')
+        creature._snn_motor_weight = float(getattr(args, 'snn_motor_weight', 1.0))
+        if creature._snn_motor_path != 'off':
+            print(f'  *** SNN MOTOR PATH: {creature._snn_motor_path} '
+                  f'(weight {creature._snn_motor_weight:g}) (logbook #318) -- the R-STDP output '
+                  f'layer reaches the joints; NOT comparable to earlier runs ***')
+        if cb is not None and getattr(args, 'cb_leg_map', 'legacy') != 'legacy':
+            cb.config.leg_map = args.cb_leg_map
+            cb.config.cf_sign = float(getattr(args, 'cb_cf_sign', 1.0))
+            print(f'  *** CEREBELLUM CF MAPPING: {cb.config.leg_map}, sign {cb.config.cf_sign:+g} '
+                  f'(logbook #323) -- NOT comparable to earlier runs ***')
+        if cb is not None and getattr(args, 'cb_output', 'legacy') != 'legacy':
+            cb.config.output_mode = args.cb_output
+            print(f'  *** CEREBELLUM OUTPUT: {cb.config.output_mode} (logbook #324) -- '
+                  f'NOT comparable to earlier runs ***')
+        if cb is not None and float(getattr(args, 'cb_output_gain', 1.0)) != 1.0:
+            cb.config.output_gain = float(args.cb_output_gain)
+            print(f'  *** CEREBELLUM OUTPUT GAIN: {cb.config.output_gain:g} (logbook #329) -- '
+                  f'NOT comparable to earlier runs ***')
+        if cb is not None and float(getattr(args, 'cb_highpass_steps', 0.0)) > 0.0:
+            cb.config.output_highpass_steps = float(args.cb_highpass_steps)
+            print(f'  *** CEREBELLUM HIGH-PASS: {cb.config.output_highpass_steps:g} steps '
+                  f'(logbook #330) -- NOT comparable to earlier runs ***')
+        if cb is not None and getattr(args, 'cb_attitude_only', False):
+            if getattr(cb.config, 'leg_map', 'legacy') != 'bittle':
+                raise SystemExit('--cb-attitude-only requires --cb-leg-map bittle (#333)')
+            cb.config.attitude_only = True
+            print('  *** CEREBELLUM ATTITUDE-ONLY: attitude climbing fibres, knees only '
+                  '(logbook #333) -- NOT comparable to earlier runs ***')
+        for _sg in getattr(args, 'servo_gain', []) or []:
+            # Weak servo (17.10.2026): scale kp in the model, keep any offset.
+            _idx_g, _fac_g = _sg.split(':')
+            _idx_g, _fac_g = int(_idx_g), float(_fac_g)
+            _mdl = creature.world._model
+            _kp0 = float(_mdl.actuator_gainprm[_idx_g, 0])
+            if abs(float(_mdl.actuator_biasprm[_idx_g, 1]) + _kp0) > 1e-6 * max(1.0, _kp0):
+                raise SystemExit(f'--servo-gain: actuator {_idx_g} is not a plain '
+                                 f'position actuator (biasprm[1] != -kp)')
+            _mdl.actuator_gainprm[_idx_g, 0] = _kp0 * _fac_g
+            _mdl.actuator_biasprm[_idx_g, 0] *= _fac_g
+            _mdl.actuator_biasprm[_idx_g, 1] = -_kp0 * _fac_g
+            print(f'  *** SERVO GAIN: actuator {_idx_g} kp {_kp0:g} -> {_kp0 * _fac_g:g} '
+                  f'-- simulated weak servo ***')
+            if not hasattr(args, '_interventions'):
+                args._interventions = []
+            args._interventions.append({
+                'type': 'servo_gain', 'actuator': _idx_g, 'factor': _fac_g,
+                'kp_before': _kp0, 'kp_after': float(_mdl.actuator_gainprm[_idx_g, 0]),
+                'biasprm_after': [float(x) for x in _mdl.actuator_biasprm[_idx_g, :3]]})
+        for _so in getattr(args, 'servo_offset', []) or []:
+            # Servo calibration error (17.10.2026): shift the position
+            # actuator's zero in the model, leave ctrl and qpos untouched.
+            _idx_s, _deg_s = _so.split(':')
+            _idx_s, _deg_s = int(_idx_s), float(_deg_s)
+            _mdl = creature.world._model
+            _kp = float(_mdl.actuator_gainprm[_idx_s, 0])
+            if abs(float(_mdl.actuator_biasprm[_idx_s, 1]) + _kp) > 1e-6 * max(1.0, _kp):
+                raise SystemExit(f'--servo-offset: actuator {_idx_s} is not a plain '
+                                 f'position actuator (biasprm[1] != -kp)')
+            _mdl.actuator_biasprm[_idx_s, 0] += _kp * np.radians(_deg_s)
+            print(f'  *** SERVO OFFSET: actuator {_idx_s} zero shifted by {_deg_s:+.1f} deg '
+                  f'(kp {_kp:g}) -- simulated calibration error ***')
+            if not hasattr(args, '_interventions'):
+                args._interventions = []
+            args._interventions.append({
+                'type': 'servo_offset', 'actuator': _idx_s, 'deg': _deg_s, 'kp': _kp,
+                'biasprm_after': [float(x) for x in _mdl.actuator_biasprm[_idx_s, :3]],
+                'effective_zero_deg': float(np.degrees(
+                    _mdl.actuator_biasprm[_idx_s, 0] / _kp)) if _kp else None})
+        # R-STDP pathway repairs (17.10.2026, #339-#341), all default off.
+        creature._mh_tonic = float(getattr(args, 'mh_tonic', 0.0))
+        creature._snn_io_full_scale = float(getattr(args, 'snn_io_full_scale', 1.0))
+        if getattr(args, 'rstdp_causal', False):
+            creature.snn.config.stdp_causal = True
+        if float(getattr(args, 'rstdp_w_max', 1.0)) != 1.0:
+            creature.snn.config.rstdp_w_max = float(args.rstdp_w_max)
+            if getattr(args, 'rstdp_w_max_mh_out', False):
+                creature.snn.config.rstdp_w_max_projection = ('motor_hidden', 'output')
+        if (getattr(args, 'rstdp_causal', False) or creature._mh_tonic > 0.0
+                or creature._snn_io_full_scale != 1.0
+                or float(getattr(args, 'rstdp_w_max', 1.0)) != 1.0):
+            print(f'  *** R-STDP REPAIRS (#339-#341): causal={bool(getattr(args, "rstdp_causal", False))} '
+                  f'w_max={float(getattr(args, "rstdp_w_max", 1.0)):g}'
+                  f'{" (MH->output only)" if getattr(args, "rstdp_w_max_mh_out", False) else ""} '
+                  f'mh_tonic={creature._mh_tonic:g} full_scale={creature._snn_io_full_scale:g} '
+                  f'-- NOT comparable to earlier runs ***')
+        creature._snn_io = getattr(args, 'snn_io', 'sim')
+        creature._snn_io_ramp_s = float(getattr(args, 'snn_io_ramp_s', 40.0))
+        creature._snn_io_encoding = getattr(args, 'snn_io_encoding', 'raw')
+        creature._snn_io_gain = float(getattr(args, 'snn_io_gain', 1.0))
+        if creature._snn_io != 'sim':
+            print(f'  *** SNN IO: {creature._snn_io} (src/brain/snn_io.py, logbook #318) -- input '
+                  f'and output as on the Bittle bridge, ramp {creature._snn_io_ramp_s:g} s; '
+                  f'--input-encoding/--snn-decoder/--snn-motor-path are ignored; NOT comparable '
+                  f'to earlier runs ***')
+            if not getattr(creature, '_hardware_sensors', False):
+                print('      WARNING: --snn-io hardware needs --hardware-sensors; this run uses '
+                      'the standard sensor path, input is NOT hardware-like.')
+            if int(getattr(creature, 'SNN_SUBSTEPS', 0)) != 6:
+                print(f'      NOTE: bridge uses 6 SNN substeps, this run '
+                      f'{getattr(creature, "SNN_SUBSTEPS", "?")}; control rate differs anyway '
+                      f'(sim 500 Hz, bridge ~5 Hz).')
+        if getattr(args, 'symmetric_output_init', False):
+            from src.brain.output_symmetry import symmetrize_output_inputs, BITTLE_PAIRS
+            _sym_rep = symmetrize_output_inputs(
+                creature.snn, n_per_joint=int(creature.NEURONS_PER_MOTOR),
+                pairs=BITTLE_PAIRS)
+            creature._symmetric_output_report = _sym_rep
+            print('  *** SYMMETRIC OUTPUT INIT (logbook #318): sum |R-L| before -> after: '
+                  + ', '.join(f'{k} {b:.2f} -> {a:.2f}' for k, (b, a) in _sym_rep.items())
+                  + ' -- NOT comparable to earlier runs ***')
+        if getattr(args, 'synaptic_scaling', False):
+            creature.snn._synaptic_scaling = True
+            creature.snn._scaling_targets = None
+            print('  *** SYNAPTIC SCALING: motor_hidden -> output after each R-STDP step '
+                  '(logbook #318) -- NOT comparable to earlier runs ***')
         creature.motor_scale = _ms          # damped SNN — learn without destabilizing
         creature._spinal_segments = None    # disable: OpenCat position control, not torque
         _profile_balance = profile.get('opencat_balance', True) if profile else True
@@ -1497,7 +2225,12 @@ def main():
 
     recorder = None
     flog_path = None
-    run_id = f'v043_{int(time.time())}'
+    # Known issue #279 (14.08.2026): int(time.time()) is second-granular, so two runs
+    # started in the same second share a run directory -- both write the SAME
+    # training_log.bin concurrently (interleaved frames, unusable) and overwrite each
+    # other's snn_state.pt / checkpoint.pt. Cost 160 compute-minutes once. The pid makes
+    # the id unique per process regardless of start time.
+    run_id = f'v043_{int(time.time())}_{os.getpid()}'
     creature_dir = f'creatures/{args.creature_name.lower()}/{run_id}'
     if not args.no_flog:
         try:
@@ -1544,8 +2277,18 @@ def main():
                     'coord_reward_weight': args.coord_reward_weight,
                     'reward_blend': args.reward_blend,
                     'snn_substeps': args.snn_substeps,
+                    # The Bittle MJCF carries its own timestep and the trainer adopts it
+                    # (0.002 instead of the 0.005 default). Without it in the header any
+                    # offline analysis has to guess, and a factor of 2.5 looked like the
+                    # robot slipping when it was a mismatched dt.
+                    'timestep': float(args.timestep),
                     # --- task #84 wall avoidance -------------------------------------
                     'imu_obstacle': bool(getattr(args, 'imu_obstacle', False)),
+                    'imu_ob_backup': int(getattr(args, 'imu_ob_backup', 0)),
+                    'honest_odometry': bool(getattr(args, 'honest_odometry', False)),
+                    'honest_velocity': bool(getattr(args, 'honest_velocity', False)),
+                    'honest_map': bool(getattr(args, 'honest_map', False)),
+                    'honest_obstacle': bool(getattr(args, 'honest_obstacle', False)),
                     'block_aversion_weight': float(getattr(args, 'block_aversion_weight', 0.0)),
                     'wall_memory_weight': float(getattr(args, 'wall_memory_weight', 0.0)),
                     'wall_memory_radius': float(getattr(args, 'wall_memory_radius', 0.0)),
@@ -1622,6 +2365,61 @@ def main():
     STUCK_SPEED_EPS = 0.02     # m/s instantaneous (logged for comparison only)
     _acc_grav_ema = None        # lazy-init from first valid reading (avoids 9.81-vs-0 startup spike)
     _acc_dyn_ema = 0.0          # high-pass dynamic-acceleration energy (hardware-able proxy)
+    _acc_dyn_base = 0.0         # slow baseline of the same signal while the gait drives (#298)
+    # --- phase-locked forward thrust (#299) ----------------------------------
+    # Measurement only in v0.8.9: nothing reads these, they are logged so the signal
+    # can be judged against the stuck labels before anything depends on it.
+    # Rationale: leg odometry alone CANNOT see a blocked robot. The servos are
+    # position-controlled, so a body pinned against the wall still cycles its joints
+    # and the feet simply slip -- forward kinematics would report motion that is not
+    # happening. The IMU has to be the second source. Each gait cycle pushes the body
+    # forward once, which leaves a pattern in accel_x anchored to the gait phase. Under
+    # contact the legs keep thrashing (accel energy stays up -- measured ratio 0.721,
+    # too weak to separate) but the PHASE-LOCKED component collapses, because the body
+    # can no longer be pushed. This differs from coord_conc, which measures how sharp
+    # the gait-band peak is with no reference to phase (ratio 0.899, weaker still).
+    PLOCK_BINS = 16             # phase bins across one gait cycle
+    # --- actuator -> qpos mapping for the joint tracking error (#299) ---------
+    # v0.8.6.4 compared qpos[7:7+n_act] against ctrl[:n_act], assuming actuator i
+    # drives joint i and both share a zero. Neither holds in MuJoCo. The result was a
+    # near-constant 1.14 rad (65 deg) with a 3 % spread over the whole run -- a fixed
+    # offset, not a tracking error. The real mapping goes through actuator_trnid
+    # (which joint an actuator drives) and jnt_qposadr (where that joint sits in qpos).
+    _act2qpos = []
+    try:
+        for _ai in range(n_act):
+            _jid = int(world._model.actuator_trnid[_ai, 0])
+            _act2qpos.append(int(world._model.jnt_qposadr[_jid]) if _jid >= 0 else -1)
+    except Exception:
+        _act2qpos = []
+    print(f'  Joint tracking: actuator->qpos map {"built" if _act2qpos else "UNAVAILABLE"}'
+          + (f' {_act2qpos}' if _act2qpos else ''))
+    # --- wall contact, GROUND TRUTH for calibration only (#299) ---------------
+    # Read straight from MuJoCo's contact list: is any body geom touching wall_geom.
+    # This is privileged and stays privileged -- it is never read by a control path,
+    # only logged, so the honest candidates can be judged against something that is
+    # actually true. The existing 'stuck' label turned out to be useless as a target:
+    # it fires in 54.6 % of all frames because STUCK_DISP_EPS (0.002 m over 30 steps)
+    # dates from a run where the robot moved three times as fast, so today's normal
+    # walking counts as stuck. Measuring candidates against it compared noise to noise.
+    _wall_geom_id = -1
+    try:
+        _wall_geom_id = int(mujoco.mj_name2id(world._model, mujoco.mjtObj.mjOBJ_GEOM, 'wall_geom'))
+    except Exception:
+        _wall_geom_id = -1
+    if _scene_has_wall:
+        print(f'  Wall contact truth: wall_geom id={_wall_geom_id} '
+              f'({"available" if _wall_geom_id >= 0 else "NOT FOUND -- contact truth unavailable"})')
+    _plock_bin = [0.0] * PLOCK_BINS     # per-bin running mean of forward acceleration
+    _plock_seen = [0] * PLOCK_BINS      # samples per bin, for the warm-up guard
+    _plock_amp = 0.0            # max-min across bins = strength of the phase-locked thrust
+    _acc_base_n = 0             # samples in the baseline; warm-up guard before the trigger arms
+    _acc_base_sum = 0.0         # warm-up accumulator: plain mean over the first samples, because
+    ACC_BASE_WARM = 400         # an EMA seeded at 0 needs ~1000 steps to converge, and until then
+                                # the trigger compares against a meaningless reference (v0.8.8 fix)
+    _stuck_honest = False       # IMU-only stuck label; computed always, used when --honest-odometry
+    _honest_odo = bool(getattr(args, 'honest_odometry', False))
+    _honest_frac = float(getattr(args, 'honest_stuck_frac', 0.5))
     _horiz_speed = 0.0
     _progress = float('nan')
     _pos_window = deque(maxlen=STUCK_WINDOW)   # base (x,y) history for net-displacement label
@@ -1797,7 +2595,34 @@ def main():
         print(f'  Danger steer drive: ON  weight={_danger_w:.3f}  radius={_danger_r:.2f}m  '
               f'(continuous away-from-danger actor, pre-efference)')
     _wall_anchored = False   # Task #84 step 1: latch -- danger landmark stamped ONCE at first wall contact (no per-step re-averaging -> no drift)
-    _WALL_ANCHOR_MIN_X = 0.15   # Task #84 step 1 fix: a progress-stall only counts as WALL contact once the robot has walked INTO the wall zone (true fwd x; wall face 0.25 / torso stop ~0.174). Without it the stall fires during the early maturation/arc phase and anchors the danger landmark near home (observed: conf 0.37 => written ~step 57). Sim-side scaffold; HW-honest IMU-only blocked-detector is the deferred pre-step-2 audit.
+    # Task #84 step 1 fix: a progress-stall only counts as WALL contact once the robot has
+    # walked INTO the wall zone (true fwd x). Without it the stall fires during the early
+    # maturation/arc phase and anchors the danger landmark near home (observed: conf 0.37
+    # => written ~step 57).
+    # Known issue #281 (14.08.2026): this used to be the CONSTANT 0.15, calibrated for the
+    # default wall face at 0.25. inject_wall() centres the wall on _wall_distance with
+    # thickness 0.20, so the face sits at (_wall_distance - 0.10). At --wall-distance 1.5
+    # the face is at 1.40 while the guard still opened at 0.15 -- effectively no guard, and
+    # the first arbitrary stall past 15 cm got stamped and latched for the whole run
+    # (observed: wall landmark at x=0.306 instead of ~1.40). Derive it from the actual wall
+    # geometry instead, with a tolerance for the torso half-length in front of the face.
+    _WALL_FACE_X = (_wall_distance - 0.10) if _scene_has_wall else 0.25
+    # 03.09.2026, NOTE not a change: head collision geoms pushed the body's forward
+    # reach from 68 mm to 102 mm, so at --wall-distance 0.35 this constant sits at
+    # 0.15 while the head touches at 0.148. It still opens -- the robot approaches
+    # yawed and gets closer than the head-on figure -- but the margin is now two
+    # millimetres and does not track the model. A version deriving it from the loaded
+    # model was built and reverted the same day (log #299): it changed nothing
+    # measurable, and the case it was meant to cover does not arise, because the
+    # rangefinder branch below is an elif -- once the ultrasonic sensor sees
+    # something, this guard is not reached at all. It stays as the blind fallback
+    # for out-of-range, the sub-2-cm dead zone and --honest-obstacle. If a later
+    # model change moves the contact point again, this is the line that breaks
+    # quietly: scripts/probe_head_wall.py measures the true value.
+    _WALL_ANCHOR_MIN_X = max(0.15, _WALL_FACE_X - 0.12)
+    if _scene_has_wall:
+        print(f'  Wall anchor guard: face={_WALL_FACE_X:.2f}m  min_x={_WALL_ANCHOR_MIN_X:.2f}m')
+    # Sim-side scaffold; HW-honest IMU-only blocked-detector is the deferred pre-step-2 audit.
     # Obstacle Run-and-Tumble (#108 RT, Marc): discrete RUN/SNIFF/TUMBLE driven by
     # the IMU block signal, mirroring the chemotaxis state machine. Active only under
     # --imu-obstacle. RUN = straight, full gait (kwkF); TUMBLE = committed turn at
@@ -1805,17 +2630,41 @@ def main():
     # Replaces the continuous throttle+bias reflex that trapped the robot in slow-turn
     # limbo. The primitives (forward, turn) already exist — this just sequences them.
     _OB_STATE = 'RUN'
+    _ob_side = 1.0          # Log #270: latched turn direction for --imu-ob-side danger
+                            # (+1 until the first geometric side is available; 'fixed' never
+                            # changes it, which keeps earlier runs bit-identical)
     _OB_TIMER = int(args.imu_ob_run)
     _OB_STEER = 0.0                                   # steering applied this step (0 in RUN, committed in TUMBLE)
     _OB_RUN = int(args.imu_ob_run)
     _OB_TUMBLE = int(args.imu_ob_tumble)
     _OB_TURN_GAIN = float(args.imu_ob_turn_gain)
     _OB_BLOCK_ON = float(args.imu_ob_block_on)
+    _OB_SOURCE = str(getattr(args, 'ob_source', 'imu'))
+    _OB_RANGE_ON = float(getattr(args, 'ob_range_on', 0.20))
+    _OB_BACKUP = int(getattr(args, 'imu_ob_backup', 0))   # 0 = no BACKUP state = original path
     _ob_tumbles = 0
+    _ob_backups = 0
     _yaw_scrub_val = 0.0
     if _block_w > 0.0:
         print(f'  Block aversion: ON  weight={_block_w:.3f}  window={args.block_aversion_window}  '
               f'(intrinsic; the drive machinery must LEARN to avoid)')
+    # known_issue #282: under 'offset' the steering command is computed, added and then
+    # discarded by the controller (~2 deg/s against 2.84 deg/s trot self-drift). Costs
+    # three 20k runs on 14.08. before it was noticed, so say it out loud.
+    if args.steering_mode == 'offset':
+        _steer_terms = []
+        if float(args.danger_steer_weight) > 0.0:
+            _steer_terms.append('--danger-steer-weight')
+        if float(args.curiosity_steer_weight) > 0.0:
+            _steer_terms.append('--curiosity-steer-weight')
+        if float(getattr(args, 'steer_undamped', 0.0)) > 0.0:
+            _steer_terms.append('--steer-undamped')
+        if args.imu_obstacle:
+            _steer_terms.append('--imu-obstacle (TUMBLE turn)')
+        if _steer_terms:
+            print('  \u26a0 steering-mode=offset: ' + ', '.join(_steer_terms) +
+                  ' will have almost NO effect (known_issue #282).')
+            print('    Use --steering-mode gait_blend for any run meant to measure turning.')
     if _coord_w > 0.0:
         print(f'  Coordination reward: ON  weight={_coord_w:.3f}  buffer W={_COORD_W} K={_COORD_K}')
 
@@ -1867,34 +2716,175 @@ def main():
         creature._prev_upright = upright
         is_fallen = creature.is_fallen()
         vel_mps = max(0.0, forward_vel / args.timestep)
+        # --- honest forward velocity (#301 A1) -----------------------------------
+        # vel_mps above comes from qpos: the true displacement, which no hardware
+        # Bittle can read. It is the root privileged input -- it reaches the SNN as a
+        # sensor channel, the competence gate, the stuck detector and the reward.
+        # The estimate replaces it with leg odometry: how far the gait SHOULD have
+        # carried the body. Phase and CPG weight come from the controller itself, the
+        # stride is a stored constant, so nothing here is unavailable on hardware.
+        # Slipping feet make the estimate too optimistic, which is the right direction:
+        # the robot believes it walked and reality disagrees.
+        _ph_now = getattr(spinal_cpg, 'phase', None)
+        _ph_prev = getattr(creature, '_vel_prev_phase', None)
+        _dphi = 0.0
+        if _ph_now is not None and _ph_prev is not None:
+            _dphi = float(_ph_now) - float(_ph_prev)
+            if _dphi < -0.5:
+                _dphi += 1.0          # unwrap the 1 -> 0 handover
+            if _dphi < 0.0:
+                _dphi = 0.0           # ignore resets from pose locks and behaviours
+        if _ph_now is not None:
+            creature._vel_prev_phase = float(_ph_now)
+        _stride_m = (args.stride_mm + args.stride_mm_per_weight
+                     * float(getattr(creature, '_cpg_weight', 0.0))) / 1000.0
+        # Direction sign (#301 B1): gait cycles always count upward, but bkF carries the
+        # body BACKWARD. Without the sign the estimate rectifies the torso's fore-and-aft
+        # sway into forward march -- the same defect the 14.08.2026 comment recorded for
+        # the old map (3.42 m mapped against 1.341 m travelled). Measured here: dead
+        # reckoning from the SIGNED forward component reproduces the true path to 0.004 m,
+        # from path length it misses by 1.490 m. The sign comes from the gait command, not
+        # from a measurement, so it exists on hardware. Set one step late, like the weight.
+        _vel_dir = float(getattr(creature, '_vel_dir', 1.0))
+        vel_est_signed = _stride_m * _dphi / args.timestep * _vel_dir
+        vel_est = max(0.0, vel_est_signed)   # sensor path stays non-negative as before
+        if getattr(args, 'honest_velocity', False):
+            vel_mps = vel_est
+        # --- blocked detector (#304) ----------------------------------------------
+        # Nav2's SimpleProgressChecker pattern, which is the established answer to this
+        # exact question: keep a reference pose, and if the robot has not covered
+        # required_movement_radius within movement_time_allowance, call it stuck. The
+        # reference resets on every bit of progress. PoseProgressChecker adds rotation
+        # as progress, which matters here because the Bittle turns in place a lot.
+        #
+        # This replaces a ratio-against-commanded-distance over a sliding window of
+        # four gait cycles. That version needed the stride calibration to be right,
+        # carried 2400 samples, and never fired: its separation was 0.688 during
+        # contact against 0.826 free, with a guessed threshold of 0.35. The absolute
+        # check needs no stride at all -- only the robot's own map position, which is
+        # accurate to 0.136 m over a run, far better than the 0.02 m question asked here.
+        _pc_pos = np.asarray(getattr(spatial_map, 'position', (0.0, 0.0)), dtype=np.float64)[:2]
+        _pc_ref = getattr(creature, '_pc_ref', None)
+        if _pc_ref is None:
+            creature._pc_ref = _pc_pos.copy()
+            creature._pc_ref_yaw = float(getattr(creature, '_yaw_integrated', 0.0))
+            creature._pc_t0 = step
+            _pc_ref = creature._pc_ref
+        _pc_moved = float(np.linalg.norm(_pc_pos - _pc_ref))
+        _pc_dyaw = float(getattr(creature, '_yaw_integrated', 0.0)) - creature._pc_ref_yaw
+        _pc_dyaw = abs((_pc_dyaw + np.pi) % (2 * np.pi) - np.pi)
+        _pc_secs = (step - creature._pc_t0) * args.timestep
+        if _pc_moved >= args.honest_block_radius or _pc_dyaw >= args.honest_block_angle:
+            creature._pc_ref = _pc_pos.copy()
+            creature._pc_ref_yaw = float(getattr(creature, '_yaw_integrated', 0.0))
+            creature._pc_t0 = step
+            _blk_flag = False
+        else:
+            _blk_flag = _pc_secs > args.honest_block_seconds
+        _blk_ratio = _pc_moved            # logged as the raw distance now, not a ratio
+        if _blk_flag:
+            creature._blk_fired = int(getattr(creature, '_blk_fired', 0)) + 1
+        creature._blk_windows = int(getattr(creature, '_blk_windows', 0)) + 1
 
-        # OpenCat recovery: physical firmware-style recovery (fold to 'dropped',
-        # then push 'up' to stand), mirroring the hardware bridge's kbalance
-        # recovery (#29) instead of a teleport reset. If 'up' does not right the
-        # body within a cycle, re-fold and retry (like the bridge's max_tries)
-        # so the robot keeps trying instead of freezing. The teleport auto-reset
-        # below is only a FAR fallback for this path (#25/#58).
-        _OC_DROP_HOLD = 80    # steps holding 'dropped' before pushing 'up'
-        _OC_CYCLE = 200       # full retry period: re-fold if still down after this
+        # OpenCat recovery: runs the firmware's OWN get-up skill 'rc', the one
+        # reaction.h invokes on IMU_EXCEPTION_FLIPPED, instead of a teleport reset.
+        # 'rc' is a BEHAVIOUR (the third OpenCat skill format, knowledge #291): a
+        # sequence of asymmetric whole-body frames. Frames 0-1 swing all four legs
+        # flat out to one side and lever the body over its long edge; frames 2-4
+        # bring the legs under the body and push it up. Filmed on the real robot
+        # (Log #275) and reproduced in sim 22.08.2026 (upright from supine at step
+        # 452). If it does not right the body, it is repeated after _OC_RC_RETRY
+        # steps, so the robot keeps trying instead of freezing. The teleport
+        # auto-reset below is only a FAR fallback for this path (#25/#58).
+        _OC_DROP_HOLD = 80    # unused since 'rc' replaced the dropped/up fold
+        _OC_CYCLE = 200       # unused since 'rc' replaced the dropped/up fold
+        _OC_RC_RETRY = 20     # 'behaviour_done' ticks between attempts. NOT steps:
+                              # the counter only advances while the sequence is
+                              # finished, so 120 produced ~1560 steps between
+                              # tries (measured 23.08.2026, v043_1787508571_11676).
+        _OC_STAND_HOLD = 60   # steps holding the stand pose after getting up
+
+        # Settling after a get-up: hold 'up' for a moment, then resume walking.
+        # Counted down here so it runs whether or not the body is currently
+        # flagged as fallen.
+        _hold = getattr(creature, '_oc_stand_hold', 0)
+        if _hold > 0:
+            creature._oc_stand_hold = _hold - 1
+            if creature._oc_stand_hold == 0:
+                spinal_cpg.set_gait('trot')
+
         if _use_opencat_gait and is_fallen:
             _oc = getattr(creature, '_oc_recovery_step', 0)
             if _oc == 0:
                 # Just fell — fold legs into the 'dropped' pose
-                spinal_cpg.set_pose('dropped', speed=3.0)
+                # lock=True (opencat_controller v2.0): the controller is driven
+                # through compute(), which until then forced the mode back to
+                # GAIT on the next tick, so none of these poses ever reached the
+                # joints and the robot trotted on while lying down.
+                # Which get-up depends on HOW the robot is down. is_fallen() is
+                # two criteria ORed together (mujoco_creature.is_fallen):
+                # height < threshold OR upright < 0.3 -- and they need different
+                # skills.
+                #   upright < 0.3  -> on its back or side. 'rc' rolls the body over
+                #                     its long edge; that is exactly what it is for.
+                #   upright >= 0.3 -> belly-down and simply too low. The body is
+                #                     ALREADY the right way up; rolling it now would
+                #                     put it on its back and create the harder
+                #                     problem. 'dropRec' pushes up from the fold.
+                # Measured 22.08.2026: 320 steps of F:Y at up:0.99 -- belly-down,
+                # with 'rc' retrying against a body that did not need rolling.
+                _oc_skill = 'rc' if upright < 0.7 else 'dropRec'
+                creature._oc_mirror = False      # first try: unmirrored
+                spinal_cpg.set_behaviour(_oc_skill)
                 creature._oc_recovery_step = 1
                 if step < 5000 or fall_count < 5:
-                    print(f'  [OPENCAT RECOVERY at step {step}]')
+                    print(f'  [OPENCAT RECOVERY at step {step}] {_oc_skill} '
+                          f'(upright={upright:.2f})')
+            elif spinal_cpg.behaviour_done:
+                # 'rc' finished and the body is STILL down: wait out the retry
+                # period, then run it again. Restarting every step would replay
+                # frame 1 forever and never reach the part that does the work.
+                # (Replaces the old dropped/up fold: every entry in POSES is
+                # left-right symmetric and so produces no roll moment, whatever
+                # the order or speed -- it could not right a supine robot at all.
+                # 'rc' is OpenCat's own get-up, asymmetric, the one the firmware
+                # invokes on IMU_EXCEPTION_FLIPPED. Log #275/#276.)
+                creature._oc_recovery_step = _oc + 1
+                if creature._oc_recovery_step % _OC_RC_RETRY == 0:
+                    # Re-decide: a failed roll can leave the body on its back,
+                    # which then needs 'rc' rather than 'dropRec'.
+                    # And ALTERNATE the direction: from a body on its side there
+                    # are two ways home and only one works. Repeating the same
+                    # one is what left the robot on its back for 1500 steps at a
+                    # time (23.08.2026). The firmware mirrors at random for this
+                    # reason; alternating is the deterministic version.
+                    _oc_skill = 'rc' if upright < 0.7 else 'dropRec'
+                    _oc_mir = not getattr(creature, '_oc_mirror', False)
+                    creature._oc_mirror = _oc_mir
+                    spinal_cpg.set_behaviour(_oc_skill, mirror=_oc_mir)
+                    if step < 5000 or fall_count < 5:
+                        print(f'  [OPENCAT RECOVERY retry at step {step}] '
+                              f'{_oc_skill}{" mirrored" if _oc_mir else ""} '
+                              f'(upright={upright:.2f})')
             else:
-                _ph = _oc % _OC_CYCLE
-                if _ph == _OC_DROP_HOLD:
-                    spinal_cpg.set_pose('up', speed=2.0)        # push up to stand
-                elif _ph == 0:
-                    spinal_cpg.set_pose('dropped', speed=3.0)   # up failed: retry
                 creature._oc_recovery_step = _oc + 1
         elif _use_opencat_gait and not is_fallen:
             if getattr(creature, '_oc_recovery_step', 0) != 0:
                 # Was recovering, now upright — resume walking
-                spinal_cpg.set_gait('trot')
+                # abort_behaviour() first (opencat_controller v2.0): if a get-up
+                # behaviour is mid-sequence, its remaining frames would otherwise
+                # play out against a body that is already standing and push it
+                # back over. The firmware breaks out of perform() the moment the
+                # FLIPPED exception clears, for exactly this reason.
+                # Then STAND before walking: 'rc' ends in a crouch (its last frame
+                # is 15 deg on all eight joints) while the stand pose is 30 deg.
+                # Starting a trot straight out of that crouch is what produced the
+                # fall-get-up-fall series of 22.08.2026 -- seven falls in 300
+                # steps, each within a few steps of standing up. Hold the stand
+                # pose for _OC_STAND_HOLD steps first and let the body settle.
+                spinal_cpg.abort_behaviour()
+                spinal_cpg.set_pose('up', speed=3.0, lock=True)
+                creature._oc_stand_hold = _OC_STAND_HOLD
                 creature._oc_recovery_step = 0
                 recovery_count += 1
                 if step < 5000 or recovery_count < 5:
@@ -1998,8 +2988,11 @@ def main():
             _acc_grav_ema = 0.98 * _acc_grav_ema + 0.02 * _acc_vec
             _acc_dyn = float(np.linalg.norm(_acc_vec - _acc_grav_ema))
             _acc_dyn_ema = 0.9 * _acc_dyn_ema + 0.1 * _acc_dyn
-        # Increment b (#208): feed buffered IMU coordination signal (gated; OFF -> no-op).
-        if _coord_w > 0.0:
+        # Increment b (#208): feed buffered IMU coordination signal.
+        # Computed ALWAYS since v0.8.8 so it can be compared against the stuck labels in
+        # any run. It stays out of the reward unless --coord-reward-weight > 0 (that gate
+        # is untouched), so this is behaviour-neutral: buffers and FFT consume no RNG.
+        if True:
             _coord_buf_ax.append(float(_acc_vec[0]))
             _coord_buf_pr.append(float(np.asarray(sensor_data.get('angular_velocity', (0.0, 0.0, 0.0)))[1]))
             if step % _COORD_K == 0 and len(_coord_buf_ax) == _COORD_W:
@@ -2019,6 +3012,71 @@ def main():
         _stuck_truth = bool(_gait_active
                             and len(_pos_window) == _pos_window.maxlen
                             and _progress < STUCK_DISP_EPS)
+        # --- IMU-only stuck label (#298) -----------------------------------------
+        # Same idea as above -- the gait drives but the body does not move -- read
+        # from the gravity-removed accelerometer energy instead of qpos. Relative to
+        # a slow baseline of itself, because the absolute level depends on gait,
+        # frequency and robot scale; an absolute threshold would not survive either.
+        # The baseline only learns while the gait drives and the robot is NOT already
+        # judged stuck, so a long contact cannot drag the reference down to itself.
+        if _gait_active and not _stuck_honest:
+            _acc_base_n += 1
+            if _acc_base_n <= ACC_BASE_WARM:
+                _acc_base_sum += _acc_dyn_ema
+                _acc_dyn_base = _acc_base_sum / _acc_base_n
+            else:
+                _acc_dyn_base = 0.999 * _acc_dyn_base + 0.001 * _acc_dyn_ema
+        _stuck_honest = bool(_gait_active
+                             and _acc_base_n >= ACC_BASE_WARM
+                             and _acc_dyn_base > 1e-9
+                             and _acc_dyn_ema < _honest_frac * _acc_dyn_base)
+        # --- phase-locked forward thrust, measurement only (#299) ----------------
+        # Bin forward acceleration by gait phase and keep a running mean per bin. A
+        # freely walking robot builds a clear pattern across the bins; a blocked one
+        # flattens it. Both inputs are hardware-available: the phase comes from the
+        # controller's own cycle, accel_x from the IMU. No sim state is read.
+        if _gait_active:
+            _ph = getattr(spinal_cpg, 'phase', None)
+            if _ph is not None:
+                _pb = int(float(_ph) * PLOCK_BINS) % PLOCK_BINS
+                _plock_seen[_pb] += 1
+                _w = 1.0 / min(_plock_seen[_pb], 200)   # mean first, then a slow window
+                _plock_bin[_pb] += _w * (float(_acc_vec[0]) - _plock_bin[_pb])
+                if min(_plock_seen) >= 20:
+                    _plock_amp = max(_plock_bin) - min(_plock_bin)
+
+        # --- joint tracking error, measurement only (#299) -----------------------
+        # The servos are position-controlled: they are given a target angle and drive
+        # towards it. When the body is pressed against the wall, the loaded legs cannot
+        # follow their target, because the reaction force holds them back. The gap
+        # between commanded and actual joint angle is therefore a force measurement
+        # without a force sensor -- the simplest form of the momentum-observer idea
+        # from #299. Both sides are hardware-available: the command is what the robot
+        # itself issues, the actual angle is servo feedback. No sim state is read.
+        # This is the fourth candidate; energy, spectral sharpness, phase locking and
+        # a novelty model over the full spectrum all failed on the IMU channel
+        # (8.7 / 0.0 / 0.0 / 14.5 % hit rate at 10 % false positives).
+        _track_err = 0.0
+        _track_err_max = 0.0
+        if _act2qpos:
+            try:
+                _q_act = np.array([world._data.qpos[_qi] if _qi >= 0 else 0.0
+                                   for _qi in _act2qpos], dtype=np.float64)
+                _q_cmd = np.asarray(world._data.ctrl[:len(_act2qpos)], dtype=np.float64)
+                _te = np.abs(_q_act - _q_cmd)
+                _track_err = float(_te.mean())
+                _track_err_max = float(_te.max())
+            except Exception:
+                pass
+
+        # --- wall contact truth, logged only (#299) ------------------------------
+        _wall_touch = 0
+        if _wall_geom_id >= 0:
+            for _ci in range(world._data.ncon):
+                _con = world._data.contact[_ci]
+                if _con.geom1 == _wall_geom_id or _con.geom2 == _wall_geom_id:
+                    _wall_touch = 1
+                    break
 
         # Foot contact sensing (Phase A of Terrain-Adaptive Locomotion)
         foot_sensor.update(world._model, world._data, step)
@@ -2081,8 +3139,44 @@ def main():
         # control-neutral (it shifted the headline 0.292->0.274). The write-once latch
         # already fixes landmark drift, so no freeze is needed -- update_position stays
         # exactly as baseline.
-        _at_wall_zone = (cur_x >= _WALL_ANCHOR_MIN_X)
-        spatial_map.update_position(vel_mps, _yaw_sp, dt=args.timestep)
+        # Honest mode drops the zone guard entirely: it tests cur_x against the known
+        # wall coordinate, which no hardware robot has. The trigger must carry it alone.
+        _at_wall_zone = True if _honest_odo else (cur_x >= _WALL_ANCHOR_MIN_X)
+        # Known issue (14.08.2026): the map used to be advanced with vel_mps, which is
+        # max(0.0, (cur_x - prev_x)/dt) -- the X difference only, half-wave rectified.
+        # Two errors compounded: (1) the gait swings the torso back and forth in X, and
+        # the clamp discards every backward component while counting every forward one,
+        # so the odometer inflates systematically (measured over 100k: map 3.42 m vs
+        # 1.341 m actually travelled, factor ~2.5); (2) it is an X velocity but was
+        # projected onto cos/sin(yaw), so as soon as the robot turns -- exactly what the
+        # curiosity steering is for -- the map advances in a direction the body never
+        # went. Fixed by using the REAL planar displacement projected onto the heading,
+        # unclamped, so backward motion subtracts and sideways motion does not count as
+        # forward. vel_mps itself is deliberately NOT touched: it feeds
+        # sensor_data['forward_velocity'], gate.update, the stuck detector and the reward
+        # paths, so changing it would not be control-neutral. Still a SCAFFOLD -- qpos is
+        # privileged sim information; HW-honest IMU odometry remains the open follow-up.
+        _cur_y_sp = float(world._data.qpos[1])
+        _prev_y_sp = getattr(creature, '_prev_y_map', _cur_y_sp)
+        creature._prev_y_map = _cur_y_sp
+        _dx_sp = cur_x - prev_x
+        _dy_sp = _cur_y_sp - _prev_y_sp
+        # signed component of the actual displacement along the current heading
+        _fwd_sp = _dx_sp * np.cos(_yaw_sp) + _dy_sp * np.sin(_yaw_sp)
+        _map_vel = float(_fwd_sp / args.timestep)
+        # --- honest map (#301 B1) -------------------------------------------------
+        # Both inputs above are privileged: the displacement comes from qpos, the
+        # heading from the quaternion. A hardware Bittle has neither. Honest mode
+        # feeds the leg-odometry estimate and a yaw angle integrated from the gyro,
+        # which is what an IMU without magnetometer actually provides. It drifts, and
+        # that drift is the quantity brain_pos_error was meant to show all along.
+        _gyro_z = float(np.asarray(sensor_data.get('angular_velocity', (0.0, 0.0, 0.0)))[2])
+        _yaw_int = float(getattr(creature, '_yaw_integrated', _yaw_sp)) + _gyro_z * args.timestep
+        creature._yaw_integrated = _yaw_int
+        if getattr(args, 'honest_map', False):
+            spatial_map.update_position(vel_est_signed, _yaw_int, dt=args.timestep)
+        else:
+            spatial_map.update_position(_map_vel, _yaw_sp, dt=args.timestep)
         _ball_id_sp = mujoco.mj_name2id(world._model, mujoco.mjtObj.mjOBJ_BODY, 'ball')
         if _ball_id_sp >= 0:
             _bp_sp = world._data.xpos[_ball_id_sp][:2].copy()
@@ -2104,7 +3198,7 @@ def main():
             _wall_rel_sp = np.array([_obs_dist_sp * np.cos(_yaw_sp), _obs_dist_sp * np.sin(_yaw_sp)])
             spatial_map.observe_landmark('wall', _wall_rel_sp, category='danger', valence=-1.0,
                                          distance=float(_obs_dist_sp))
-        elif _stuck_truth and _at_wall_zone and not _wall_anchored:
+        elif (_stuck_honest if _honest_odo else _stuck_truth) and _at_wall_zone and not _wall_anchored:
             # Contact-anchored wall memory (#232 / Task #84 step 1): the blind dog stores
             # the "pain" at the FIRST moment forward translation collapses while the gait
             # is still driving AND the robot has reached the wall zone (cur_x >=
@@ -2638,6 +3732,12 @@ def main():
         # between "wall" and "safe" on every step.
         obstacle_reward = 0.0
         _obs_dist = sensor_data.get('obstacle_distance', -1.0)
+        if getattr(args, 'honest_obstacle', False):
+            # No rangefinder on the real robot (#301 A3). -1 is the "nothing
+            # measured" value the code below already handles, and it switches off
+            # the obstacle reward with it, since that is gated on _obs_dist >= 0.
+            _obs_dist = -1.0
+            sensor_data['obstacle_distance'] = -1.0
         
         # Hysteresis: if rangefinder recently saw wall, use last known distance
         if _obs_dist >= 0 and _obs_dist < 2.0:
@@ -2694,14 +3794,67 @@ def main():
             if _OB_STATE == 'RUN':
                 if _OB_TIMER <= 0:
                     # SNIFF (instantaneous): evaluate the clean straight-run block reading.
-                    if _block_aversion >= _OB_BLOCK_ON:
-                        _OB_STATE = 'TUMBLE'
-                        _OB_TIMER = _OB_TUMBLE
-                        _ob_tumbles += 1
+                    #
+                    # 06.09.2026: with --ob-source rangefinder the trigger is the real
+                    # distance instead of the IMU block variance. The comment above --
+                    # "the Bittle rangefinder reads a constant ~4.0" -- stopped being true
+                    # when the ultrasonic sensor went on the head (#311). Nothing else in
+                    # the cycle changes: BACKUP, the committed turn, the side choice and
+                    # the steering magnitude were all measured against the IMU trigger
+                    # (#267, #269, #270, backup 28.08.) and are reused as they stand.
+                    #
+                    # Why this is enough for cornering, which one fixed sensor looked
+                    # unable to do: the side information does not come from a second
+                    # sensor, it comes from the TURN. The robot turns and keeps reading;
+                    # when the distance opens up, the next SNIFF passes and it runs on.
+                    # Every cheap vacuum robot works this way.
+                    if _OB_SOURCE == 'rangefinder':
+                        _ob_blocked = (_obs_dist >= 0.0) and (_obs_dist <= _OB_RANGE_ON)
+                    else:
+                        _ob_blocked = _block_aversion >= _OB_BLOCK_ON
+                    if _ob_blocked:
+                        # BACKUP (28.08.2026): break contact BEFORE turning. The
+                        # front chassis geom touches the wall 6.3 cm ahead of the
+                        # torso origin, so a pinned robot cannot rotate at all --
+                        # measured ceiling 35.5 deg over 60k steps, with the steering
+                        # command sitting at 0.95. Free-field turning has no such
+                        # ceiling (372 deg in 20k), so the obstacle is geometric, not
+                        # a lack of turning authority. _OB_BACKUP = 0 keeps the
+                        # original SNIFF -> TUMBLE path bit-identical.
+                        if _OB_BACKUP > 0:
+                            _OB_STATE = 'BACKUP'
+                            _OB_TIMER = _OB_BACKUP
+                            _ob_backups += 1
+                        else:
+                            _OB_STATE = 'TUMBLE'
+                            _OB_TIMER = _OB_TUMBLE
+                            _ob_tumbles += 1
+                        # Log #270 (15.08.2026): which WAY to turn. 'fixed' is the original
+                        # constant gain, i.e. always the same direction regardless of where
+                        # the wall actually is. Measured consequence: danger_steer, which
+                        # picks its side from the geometry, ended up OPPOSING it in 90.8% of
+                        # tumble frames -- and removing danger_steer made the heading WORSE
+                        # (32.1 -> 17.4 deg) even though the summed command tripled. The
+                        # constant direction was wrong and danger_steer was correcting it.
+                        # 'danger' latches the geometric evasion side at tumble start, so the
+                        # state machine and the geometry add up instead of cancelling. Uses
+                        # the previous step's _danger_side (1-step lag, same as the
+                        # _block_aversion read above); falls back to the last good side, or
+                        # to +1 before any side was ever committed.
+                        if args.imu_ob_side == 'danger':
+                            if _danger_side != 0:
+                                _ob_side = float(_danger_side)
+                            # else: keep the previously latched _ob_side
                     else:
                         _OB_TIMER = _OB_RUN          # clear -> keep running straight
+            if _OB_STATE == 'BACKUP':
+                _OB_STEER = 0.0                        # straight back, no turn yet
+                if _OB_TIMER <= 0:
+                    _OB_STATE = 'TUMBLE'
+                    _OB_TIMER = _OB_TUMBLE
+                    _ob_tumbles += 1
             if _OB_STATE == 'TUMBLE':
-                _OB_STEER = _OB_TURN_GAIN           # committed turn (kwkL), full gait
+                _OB_STEER = _OB_TURN_GAIN * _ob_side   # committed turn (kwkL), full gait
                 if _OB_TIMER <= 0:
                     _OB_STATE = 'RUN'
                     _OB_TIMER = _OB_RUN
@@ -2837,6 +3990,23 @@ def main():
             cb.update(creature, sensor_data)
 
         ne_lvl = creature.snn.neuromod_levels.get('ne', 0.2)
+
+        # --- Spatial danger into the behaviour channel (23.08.2026) ---
+        # The planner had no obstacle input at all: Situation carried smell and
+        # sound (Issue #75) but nothing about walls, so it kept choosing
+        # exploration while the spatial map was signalling danger right beside
+        # it. Log #279 measured the cost: motor_babbling in front of the wall
+        # damps the stride to amp 0.70, and because gait_blend mixes the turn
+        # INTO the stride, the turn is damped with it -- 19.9 degrees where the
+        # same command gives 42.5 without drives.
+        #
+        # ONE STEP LATE, deliberately: _danger_steer/_danger_side are computed
+        # further down the loop (~Z.3409), after this point. Rather than move
+        # the wall logic and risk changing what it does, the previous step's
+        # values are used -- 2 ms at 500 Hz, against a behaviour decision that
+        # is re-made every few hundred steps.
+        sensor_data['danger'] = float(getattr(creature, '_prev_danger', 0.0))
+        sensor_data['danger_side'] = float(getattr(creature, '_prev_danger_side', 0.0))
 
         # --- Issue #57: Drive Loop → CPG modulation ---
         if drive_bridge and step > 500:
@@ -3010,9 +4180,52 @@ def main():
         # The continuous #108 reflex above is dormant under --imu-obstacle (obs ~4.0).
         # The variance feedback removes this commanded yaw from the block read.
         if args.imu_obstacle:
-            _cpg_steering += _OB_STEER
-            if _OB_STATE == 'TUMBLE':
-                _cpg_freq_direction = -1.0          # reverse to unjam from the wall (kbk)
+            # Log #267 (15.08.2026): the committed TUMBLE turn was cancelling itself.
+            # _cpg_freq_direction = -1.0 makes freq_scale negative; the OpenCatController
+            # advances its phase as dt/cycle_time * freq_scale (Z.426), so a negative value
+            # runs the phase BACKWARDS -- and under 'gait_blend' the turn table is sampled
+            # at that same phase (Z.464-478). A left-turn stride played backwards rotates
+            # the body to the RIGHT, so the impulse undid itself over the cycle. Measured:
+            # 2993 TUMBLE frames at full turn gain produced +2.9 deg in total, ~0.04 deg per
+            # tumble, with TUMBLE and RUN turning against each other.
+            _ob_steer_eff = _OB_STEER
+            # Log #269: 'inplace'/'backgait' do not fiddle with freq_scale at all -- they
+            # switch to the gait whose OWN turn table is the manoeuvre we want. gait_blend
+            # then reaches it automatically, because _get_turn_frames() maps 'xxF' -> 'xxL':
+            #   vtF -> vtL  turn on the spot, no forward thrust, so the wall cannot push
+            #               the heading straight again (the 32-deg ceiling hypothesis)
+            #   bkF -> bkL  back up WHILE turning -- OpenCat's own table for it, which is
+            #               what 'on' was trying to approximate by playing wkL backwards
+            _ob_gait_want = None
+            if _OB_STATE == 'BACKUP':
+                # Straight reverse on OpenCat's own table, independent of the
+                # imu_ob_reverse mode, which only governs the TUMBLE.
+                _ob_gait_want = 'bkF'
+            elif _OB_STATE == 'TUMBLE':
+                if args.imu_ob_reverse == 'on':
+                    _cpg_freq_direction = -1.0      # reverse to unjam from the wall (kbk)
+                elif args.imu_ob_reverse == 'signed':
+                    _cpg_freq_direction = -1.0      # still back off ...
+                    _ob_steer_eff = -_OB_STEER      # ... but command the mirrored turn
+                elif args.imu_ob_reverse == 'inplace':
+                    _ob_gait_want = 'vtF'
+                elif args.imu_ob_reverse == 'backgait':
+                    _ob_gait_want = 'bkF'
+                # 'off': gait stays forward and untouched.
+            elif args.imu_ob_reverse in ('inplace', 'backgait') or _OB_BACKUP > 0:
+                _ob_gait_want = 'trot'              # RUN: back to the normal stride
+            if _ob_gait_want is not None and _use_opencat_gait and not is_fallen:
+                if getattr(creature, '_ob_gait_active', None) != _ob_gait_want:
+                    # set_gait keeps the current phase, so the switch is continuous
+                    spinal_cpg.set_gait(_ob_gait_want)
+                    creature._ob_gait_active = _ob_gait_want
+            # Direction of travel for the odometry estimate (#301 B1). Both sources are
+            # commands, not measurements: which gait table is loaded, and whether the
+            # phase is being driven backwards. Read one step later by vel_est_signed.
+            _active_gait = str(getattr(creature, '_ob_gait_active', '') or '')
+            creature._vel_dir = -1.0 if (_active_gait.startswith('bk')
+                                         or _cpg_freq_direction < 0) else 1.0
+            _cpg_steering += _ob_steer_eff
 
         # v0.4.8: Run-and-Tumble chemotaxis (replaces v0.4.7 continuous steering)
         # Biology: chemotaxis in animals is NOT continuous proportional steering.
@@ -3141,11 +4354,19 @@ def main():
                         # Head-on and not yet committed: pick a side and stay with it.
                         _danger_side = 1
                     _danger_steer = _danger_w * float(_danger_side) * _prox_s * _ahead_s
+                    # Carry to the next step for the behaviour planner, which
+                    # runs earlier in the loop and would otherwise never see it.
+                    creature._prev_danger = abs(_danger_steer)
+                    creature._prev_danger_side = float(_danger_side)
                     _danger_steps += 1
                 else:
                     _danger_side = 0        # danger abeam/behind/out of range -> release the commitment
+                    creature._prev_danger = 0.0
+                    creature._prev_danger_side = 0.0
             else:
                 _danger_side = 0            # nothing remembered nearby
+                creature._prev_danger = 0.0
+                creature._prev_danger_side = 0.0
             _cpg_steering += _danger_steer
 
         # Task #96 Weg 2: intrinsic curiosity steering. Turn toward the least-visited
@@ -3183,6 +4404,17 @@ def main():
         # wz > 0 = turning left (counterclockwise from above)
         # On hardware: MPU6050 gyro_z provides the same signal.
         _yaw_rate = float(sensor_data.get('angular_velocity', [0, 0, 0])[2])
+        # 17.10.2026: sustained rotation for vestibular discomfort. With
+        # --vestibular-yaw-tau N (control steps) the discomfort uses an EMA of
+        # the yaw rate, so the trot's yaw wobble (~0.1 rad/s RMS) averages out
+        # and a steady drift remains. 0 = momentary rate (unchanged).
+        _vy_tau = float(getattr(args, 'vestibular_yaw_tau', 0.0))
+        if _vy_tau > 0.0:
+            _ye = getattr(args, '_yaw_ema', 0.0) + (_yaw_rate - getattr(args, '_yaw_ema', 0.0)) / _vy_tau
+            args._yaw_ema = _ye
+            _yaw_for_vest = _ye
+        else:
+            _yaw_for_vest = _yaw_rate
 
         # Block aversion (intrinsic, #213/#206): the body's own sense of being
         # stuck, with the robot's OWN behaviour fed back into the variance (Marc).
@@ -3276,6 +4508,25 @@ def main():
 
         gate.update(step, vel_mps, is_fallen, upright=upright)
         cpg_weight = gate.get_cpg_weight()
+        # Full CPG authority while a get-up runs (23.08.2026).
+        # apply_motor_output blends controls = cpg_cmd * cpg_weight +
+        # snn_correction. At the gate's cpg_min of 0.40 only 40 percent of the
+        # recovery sequence reaches the joints, with an SNN correction that knows
+        # nothing about it added on top. Measured: with the gate the robot needed
+        # 3669 steps to get off its back and mostly failed; with
+        # --no-competence-gate every attempt succeeded in ~210 steps.
+        # This has to sit AFTER gate.update(), which recomputes the weight every
+        # step -- setting it earlier in the loop is silently overwritten here.
+        # Biology: a righting reflex does not negotiate with the cortex.
+        # Full CPG authority while a get-up runs (23.08.2026), and silence the
+        # postural reflexes for its duration -- see apply_motor_output, where the
+        # flag suppresses reflex, terrain and balance corrections that would
+        # otherwise write onto the same joints as the sequence.
+        if getattr(creature, '_oc_recovery_step', 0) != 0:
+            cpg_weight = 1.0
+            creature._recovery_active = True
+        else:
+            creature._recovery_active = False
         creature._cpg_cmd = cpg_cmd
         creature._cpg_weight = cpg_weight
         # Task #92/#94: hand the controller's pure turn-only delta + its weight to
@@ -3332,13 +4583,72 @@ def main():
                 # A puppy spinning in circles gets dizzy. This feeds into
                 # the emotion system as negative valence, not as a motor
                 # correction (that's the vestibulospinal reflex).
-                'vestibular_discomfort': min(1.0, (min(1.0, max(0.0, (abs(_yaw_rate) - 0.3) * 2.0)) if abs(_yaw_rate) > 0.3 else 0.0) + _block_w * _block_aversion),
+                # 17.10.2026: threshold/gain configurable (--vestibular-yaw-threshold,
+                # --vestibular-yaw-gain; defaults 0.3 rad/s and 2.0 = unchanged). The
+                # 0.3 rad/s (17 deg/s) dead zone hides a mechanical drift of ~2.5 deg/s;
+                # human canal threshold is ~1-2 deg/s.
+                'vestibular_discomfort': min(1.0, (min(1.0, max(0.0, (abs(_yaw_for_vest) - float(args.vestibular_yaw_threshold)) * float(args.vestibular_yaw_gain))) if abs(_yaw_for_vest) > float(args.vestibular_yaw_threshold) else 0.0) + _block_w * _block_aversion),
             },
         )
 
         # === SNN DIAGNOSTICS (temporary) ===
         if step % 500 == 0 and step <= 5000:
             diagnose_snn(creature, step)
+
+        # === RECOVERY CHAIN DIAGNOSTIC (temporary, read-only) ===
+        # Log #280, step 1: measure whether _recovery_active and _cpg_weight
+        # really carry the expected values while a get-up sequence runs, and how
+        # much of the commanded sequence survives the motor chain. Reads
+        # attributes that apply_motor_output already stores; writes no state that
+        # any other code reads, so the run stays bit-identical. Remove after the
+        # measurement.
+        #   cmd      = |_cpg_cmd|max            commanded delta (behaviour frame)
+        #   snn      = |_dbg_snn_controls|max   SNN part after motor_scale
+        #   mix      = |_dbg_mixed_controls|max cpg*cpg_weight + snn
+        #   last     = |_last_controls|max      after spinal segments / clip
+        #   applied  = |ctrl - standing|max     what the joints actually got
+        #   ratio    = applied / cmd            total damping of the sequence
+        _rc_now = int(getattr(creature, '_oc_recovery_step', 0))
+        _rc_prev = int(getattr(creature, '_rc_diag_prev', 0))
+        _rc_hold = int(getattr(creature, '_oc_stand_hold', 0))
+        _rc_lines = int(getattr(creature, '_rc_diag_lines', 0))
+        if (_rc_now != 0 or _rc_prev != 0 or _rc_hold > 0) and _rc_lines < 800:
+            if _rc_now <= 40 or _rc_now % 25 == 0 or _rc_now == 0:
+                _rc_n = world.n_actuators
+                _rc_pd = getattr(creature, '_pd_controller', None)
+                _rc_ctrl = np.asarray(world._data.ctrl[:_rc_n], dtype=float)
+                if _rc_pd is not None:
+                    _rc_applied = _rc_ctrl - np.asarray(_rc_pd['standing'][:_rc_n], dtype=float)
+                else:
+                    _rc_applied = _rc_ctrl
+                def _rc_max(v):
+                    if v is None:
+                        return float('nan')
+                    return float(np.max(np.abs(np.asarray(v, dtype=float))))
+                _rc_cmd_m = _rc_max(getattr(creature, '_cpg_cmd', None))
+                _rc_app_m = _rc_max(_rc_applied)
+                _rc_ratio = (_rc_app_m / _rc_cmd_m) if _rc_cmd_m > 1e-9 else float('nan')
+                _rc_mode = getattr(spinal_cpg, 'mode', None)
+                print(f'  [RCDIAG {step}] rc={_rc_now} hold={_rc_hold} '
+                      f'F={int(is_fallen)} up={upright:+.2f} '
+                      f'mode={getattr(_rc_mode, "name", _rc_mode)} '
+                      f'beh={getattr(spinal_cpg, "_behaviour_name", None)} '
+                      f'mir={getattr(creature, "_oc_mirror", None)} '
+                      f'done={getattr(spinal_cpg, "behaviour_done", None)} | '
+                      f'rec_act={getattr(creature, "_recovery_active", None)} '
+                      f'cpg_w={getattr(creature, "_cpg_weight", float("nan")):.3f} '
+                      f'gate_w={getattr(gate, "cpg_weight", float("nan")):.3f} '
+                      f'ms={getattr(creature, "motor_scale", 1.0):.2f} '
+                      f'sseg={getattr(creature, "_spinal_segments", None) is not None} '
+                      f'bal={getattr(creature, "_opencat_balance", None) is not None} '
+                      f'rfx={getattr(creature, "_reflex_cmd", None) is not None} | '
+                      f'cmd={_rc_cmd_m:.3f} '
+                      f'snn={_rc_max(getattr(creature, "_dbg_snn_controls", None)):.3f} '
+                      f'mix={_rc_max(getattr(creature, "_dbg_mixed_controls", None)):.3f} '
+                      f'last={_rc_max(getattr(creature, "_last_controls", None)):.3f} '
+                      f'applied={_rc_app_m:.3f} ratio={_rc_ratio:.3f}')
+                creature._rc_diag_lines = _rc_lines + 1
+        creature._rc_diag_prev = _rc_now
 
         # ================================================================
         # BABY-KI: Compute intrinsic reward for NEXT step's learning signal.
@@ -3505,9 +4815,67 @@ def main():
             _gc.collect()
 
         if recorder and step % args.record_interval == 0:
+            # Ground truth in the LIGHT frame (06.09.2026, KNOWN_ISSUES #306).
+            # The rich 0x02 frame carries pos_x, yaw, obstacle_distance and
+            # wall_touch, but it is written only every 1000 steps -- nine frames in
+            # a 10k run. Every wall analysis therefore had nine samples, which
+            # produced a string of wrong conclusions: a nose "26.9 mm inside the
+            # wall" that was not, a maximum approach two scripts disagreed about,
+            # and a heading analysis that saw nothing at all.
+            # x and y were already going into every light frame via extra_creature;
+            # what was missing is heading and distance, which is what any wall
+            # question actually needs. Four extra floats over a run. The rich frame
+            # stays rare because it also carries the brain map and base64 grids.
+            # Additive only: no existing key changes meaning.
             try:
                 qpos = world._data.qpos
                 extra_creature = dict(step=step, x=float(qpos[0]), y=float(qpos[1]))
+                _o_eul = sensor_data.get('orientation_euler', None)
+                extra_creature['yaw'] = float(_o_eul[2]) if _o_eul is not None and len(_o_eul) > 2 else 0.0
+                extra_creature['obstacle_distance'] = float(
+                    sensor_data.get('obstacle_distance', -1.0))
+                # The learning signal, and what it is made of, in EVERY light frame.
+                # This is the only thing R-STDP ever sees (reward_blend is 0 by
+                # default, so the external reward and the wall penalty inside it are
+                # multiplied by zero). Sixty samples from the rich frame were not
+                # enough to say whether any of these five reacts to a wall, which is
+                # the open question of 06.09.2026. Five floats per light frame.
+                _irc_l = getattr(creature.brain, '_intrinsic_components', None) if creature.brain else None
+                if _irc_l:
+                    extra_creature['intrinsic_reward'] = float(
+                        getattr(creature.brain, '_intrinsic_reward', 0.0))
+                    extra_creature['ir_vestibular'] = float(_irc_l.get('vestibular', 0.0))
+                    extra_creature['ir_curiosity'] = float(_irc_l.get('curiosity', 0.0))
+                    extra_creature['ir_empowerment'] = float(_irc_l.get('empowerment', 0.0))
+                    extra_creature['ir_proprio'] = float(_irc_l.get('proprio', 0.0))
+                    extra_creature['ir_scent'] = float(_irc_l.get('scent', 0.0))
+                # Prediction error in the light frame too (06.09.2026). This is the
+                # candidate for an intrinsic wall signal: walking into a wall means the
+                # predicted forward motion did not happen. Before building anything on
+                # it, it has to be shown that it actually rises on contact -- and how
+                # far. To matter it has to vary on the scale of ir_curiosity, whose std
+                # over a 60k wall run is 0.436; a term with 0.01 of swing would be built,
+                # logged and inert.
+                extra_creature['prediction_error'] = float(
+                    getattr(creature.brain, '_prediction_error', 0.0)) if creature.brain else 0.0
+                if cb is not None and getattr(cb, 'inferior_olive', None) is not None:
+                    try:
+                        _fm_l = cb.inferior_olive.get_forward_model_stats()
+                        extra_creature['pred_error'] = float(_fm_l.get('prediction_error', 0.0))
+                    except Exception:
+                        pass
+                # The blocked detector (#304): distance actually covered while movement
+                # was commanded. Candidate for the intrinsic wall signal after the
+                # forward model failed -- pred_error is LOW at a wall, because a model
+                # predicting "little happens" is right when little happens, so using it
+                # as reward would REWARD standing at a wall. "I wanted to and could not"
+                # is a different quantity, and this is it. It has read "logged only, not
+                # wired" since 30.08.
+                try:
+                    extra_creature['blk_ratio'] = float(_blk_ratio)
+                    extra_creature['blk_flag'] = 1 if _blk_flag else 0
+                except NameError:
+                    pass
                 # Store ball position in FLOG for video rendering
                 _ball_id_flog = mujoco.mj_name2id(world._model, mujoco.mjtObj.mjOBJ_BODY, 'ball')
                 if _ball_id_flog >= 0:
@@ -3523,6 +4891,18 @@ def main():
                 else:
                     extra_creature['dist_to_light'] = -1.0
                 extra_creature['intent_yaw_rate'] = float(getattr(creature, '_steering_offset', 0.0))
+                # Instrumentation (#324): cerebellar and R-STDP correction per joint,
+                # after motor_scale, every dense frame (every 10 steps), so pulses
+                # and bursts become visible. Absent part -> field omitted.
+                _cbc = getattr(creature, '_dbg_cb_controls', None)
+                if _cbc is not None:
+                    extra_creature['cb_corr'] = [round(float(x), 5) for x in _cbc[:8]]
+                _rsc = getattr(creature, '_dbg_rstdp_controls', None)
+                if _rsc is not None:
+                    extra_creature['rstdp_corr'] = [round(float(x), 5) for x in _rsc[:8]]
+                _cps = getattr(creature, '_cpg_phase_input', None)
+                if _cps is not None and len(_cps) >= 2:
+                    extra_creature['cpg_sc'] = [round(float(_cps[0]), 5), round(float(_cps[1]), 5)]
                 recorder.record_creature(joint_positions=qpos.copy(), joint_velocities=world._data.qvel.copy(),
                     center_of_mass=qpos[:3].copy(), heading=float(qpos[3]), speed=vel_mps, **extra_creature)
             except Exception as e:
@@ -3543,6 +4923,12 @@ def main():
                     'falls': fall_count, 'reward': reward, 'upright': upright,
                     'is_fallen': 1 if is_fallen else 0, 'recoveries': recovery_count,
                     'da_reward': da_signal, 'vel_mps': vel_mps,
+                    'vel_est': vel_est,          # leg-odometry estimate, always logged (#301 A1)
+                    'vel_est_signed': vel_est_signed,   # same, with the gait direction sign
+                    'blk_ratio': float(_blk_ratio),     # believed / commanded distance (#304)
+                    'blk_flag': 1 if _blk_flag else 0,  # blocked verdict, not yet wired anywhere
+                    'yaw_true': float(_yaw_sp),  # from the quaternion, privileged
+                    'yaw_est': float(getattr(creature, '_yaw_integrated', 0.0)),  # gyro integral
                     'actor_competence': gate.actor_competence, 'cpg_weight': cpg_weight,
                     'terrain_type': terrain_cfg.terrain_type, 'terrain_difficulty': terrain_cfg.difficulty,
                     'pci': last_pci, 'consciousness_level': brain_result.get('consciousness_level', 0),
@@ -3600,6 +4986,8 @@ def main():
                 flog_data['vestibular_cycles'] = _safe(spinal_cpg, '_cycles_completed', 0)
                 # Stuck detection (Increment A2): real sim label + hardware-able proxy.
                 flog_data['stuck'] = 1 if _stuck_truth else 0      # gait commanded but no NET progress over window
+                flog_data['stuck_honest'] = 1 if _stuck_honest else 0   # same label from IMU only (#298)
+                flog_data['accel_dyn_base'] = float(_acc_dyn_base)      # its running baseline
                 flog_data['progress'] = (0.0 if _progress != _progress else _progress)  # net displacement over window (NaN→0 until full)
                 flog_data['stuck_speed'] = _horiz_speed            # instantaneous |xy-vel| (logged for comparison)
                 flog_data['accel_dyn'] = _acc_dyn_ema              # accel-only proxy (also on hardware)
@@ -3658,6 +5046,15 @@ def main():
                 flog_data['yaw_scrub'] = _yaw_scrub_val            # rolling yaw std (the wall signature)
                 flog_data['wall_mem_aversion'] = _wall_mem_av      # Task #84 step 2: anticipatory boundary-aversion contribution (0.0 when flag off)
                 flog_data['ob_steer'] = float(_OB_STEER)           # committed RT turn applied (0 in RUN, gain in TUMBLE)
+                flog_data['ob_reverse_mode'] = str(args.imu_ob_reverse)   # Log #267: 'on' | 'off' | 'signed'
+                flog_data['ob_side_mode'] = str(args.imu_ob_side)          # Log #270: 'fixed' | 'danger'
+                # 23.08.2026: what the BEHAVIOUR planner actually received as
+                # danger. Without this there is no way to tell a planner that
+                # ignores the signal from a signal that never arrives.
+                flog_data['beh_danger'] = float(sensor_data.get('danger', 0.0))
+                flog_data['beh_danger_side'] = float(sensor_data.get('danger_side', 0.0))
+                flog_data['ob_side'] = float(_ob_side)                     # latched turn direction (+1 / -1)
+                flog_data['steering_mode'] = str(args.steering_mode)      # known_issue #282: under 'offset' every steering term is inert
                 flog_data['danger_steer'] = float(_danger_steer)   # Task #84 step 4: continuous away-from-danger drive applied to steering (0.0 when flag off)
                 flog_data['danger_side'] = int(_danger_side)       # Task #84 step 4: committed evasion side (+1 right, -1 left, 0 not committed)
                 # Task #84 step 4 diagnosis: steering in a trot works ONLY through asymmetric
@@ -3691,8 +5088,13 @@ def main():
                     return right - left
                 flog_data['asym_cpg'] = _asym(getattr(creature, '_cpg_cmd', None))
                 flog_data['asym_snn'] = _asym(getattr(creature, '_dbg_snn_controls', None))
+                # asym_snn is the CEREBELLAR + (if --snn-motor-path add) R-STDP part,
+                # after motor_scale (#318). asym_rstdp is the R-STDP part alone.
+                flog_data['asym_rstdp'] = _asym(getattr(creature, '_dbg_rstdp_controls', None))
                 flog_data['asym_mixed'] = _asym(getattr(creature, '_dbg_mixed_controls', None))
                 flog_data['ob_tumbles'] = int(_ob_tumbles)         # cumulative tumble count (#108 RT)
+                flog_data['ob_backups'] = int(_ob_backups)         # cumulative BACKUP count (28.08.2026)
+                flog_data['ob_state'] = str(_OB_STATE)             # RUN | BACKUP | TUMBLE
                 flog_data['proprio_delta'] = brain_result.get('proprioceptive_delta', 0.0)
                 flog_data['body_anomaly_ema'] = brain_result.get('body_anomaly_ema', 0.0)
                 flog_data['learning_signal'] = learning_signal
@@ -3708,8 +5110,12 @@ def main():
                 except AttributeError:
                     pass   # aeltere SNN-Version ohne get_health()
                 flog_data['reward_blend'] = _blend
-                if _coord_w > 0.0:
-                    flog_data['coord_conc'] = _coord_concentration
+                flog_data['coord_conc'] = _coord_concentration
+                flog_data['plock_amp'] = float(_plock_amp)          # phase-locked thrust (#299)
+                flog_data['wall_touch'] = int(_wall_touch)          # GROUND TRUTH, logged only (#299)
+                flog_data['track_err'] = float(_track_err)          # mean |commanded - actual| joint angle
+                flog_data['track_err_max'] = float(_track_err_max)  # worst joint, where contact should show
+                flog_data['gait_phase'] = float(getattr(spinal_cpg, 'phase', 0.0) or 0.0)
                 # Issue #75: Sensory environment
                 if sensory_env or visual_env:
                     flog_data['smell_strength'] = sensor_data.get('smell_strength', 0.0)
@@ -4004,6 +5410,42 @@ def main():
     print(f'  Speed: {avg_ms:.2f}ms/step ({1000/avg_ms:.0f} sps)')
     print(f'  Max distance: {max_dist:.3f}m')
     print(f'  Falls: {fall_count:,}  Recoveries: {recovery_count}  Resets: {reset_count}')
+    # Test hooks that CHANGE THE MECHANISM belong in the summary, not only in the
+    # startup log a screen and a half above: a run's headline numbers are
+    # meaningless without knowing whether the joints were the model's or a
+    # widened diagnostic set. Printed only when active, so normal runs are
+    # unchanged.
+    if float(getattr(args, 'joint_range', 0.0)) > 0.0:
+        print(f'  *** JOINT RANGE PATCHED: +/-{float(args.joint_range):.2f} rad '
+              f'(model default ~+/-1.57) -- NOT comparable to normal runs ***')
+    if float(getattr(args, 'foot_torsion', 0.0)) > 0.0:
+        print(f'  *** FOOT TORSION PATCHED: condim 4, friction '
+              f'{float(args.foot_torsion):.3f} -- NOT comparable to normal runs ***')
+    if getattr(args, 'imu_obstacle', False):
+        _src = str(getattr(args, 'ob_source', 'imu'))
+        _trig = (f'rangefinder <= {float(getattr(args, "ob_range_on", 0.20)):.2f} m'
+                 if _src == 'rangefinder'
+                 else f'IMU block variance >= {float(args.imu_ob_block_on):.2f}')
+        print(f'  Run-and-Tumble: {_ob_tumbles} tumbles, {_ob_backups} backups'
+              f'  (trigger: {_trig})')
+        if _ob_tumbles == 0:
+            print('    NOTE: never triggered. Either the robot did not get close enough, '
+                  'or the threshold is wrong -- not evidence that avoidance works.')
+    if getattr(args, 'head_sensor', None) is not None:
+        _p = args.head_sensor_pos
+        print(f'  *** HEAD SENSOR MOUNTED: rangefinder "ultrasonic", '
+              f'{float(args.head_sensor) * 1000:.1f} g at head-local '
+              f'({_p[0] * 1000:.1f}, {_p[1] * 1000:.1f}, {_p[2] * 1000:.1f}) mm -- '
+              f'NOT comparable to normal runs ***')
+        print(f'      Single ray, not a cone: the real RUS-04 sees within ~15 deg and '
+              f'catches thin obstacles this misses, and it loses the echo on surfaces '
+              f'angled past ~30 deg where a ray still hits.')
+    if getattr(args, 'lock_neck', None) is not None:
+        print(f'  *** NECK LOCKED at {float(args.lock_neck):+.3f} rad '
+              f'(model ships a free joint +/-0.5 rad, stand keyframe -0.480) -- '
+              f'NOT comparable to normal runs ***')
+        print(f'      Matches the real robot: head servo unplugged, head fixed. '
+              f'Head reach 96.0 mm at 0.0 rad vs 102.0 mm at the shipped -0.48.')
     if _scene_has_wall:
         print(f'  Wall hits: {wall_episode_count}  (episodic resets)')
     print(f'  Best upright streak: {best_upright_streak}')
@@ -4019,7 +5461,86 @@ def main():
     if drive_bridge:
         ds = drive_bridge.get_state()
         print(f'  Final behavior: {ds["behavior"]} (freq={ds["freq_scale"]:.2f} amp={ds["amp_scale"]:.2f})')
+        # known_issue #282 / Log #267: both of these silently decide whether any steering
+        # term had an effect at all, so they belong in the summary a run is judged from.
+        _rev_note = '' if not args.imu_obstacle else f'  ob-reverse: {args.imu_ob_reverse}  ob-side: {args.imu_ob_side}'
+        print(f'  Steering mode: {args.steering_mode}{_rev_note}')
         print(f'  Behavior history: {" → ".join(ds["behavior_history"][-8:])}')
+    # --- Setup facts repeated at the END of the run ---------------------------
+    # These are decided at startup and scroll away long before the run finishes.
+    # Every one of them has already cost a wrong conclusion: a missing wall_geom
+    # silently drops the contact ground truth, a mismatched timestep made correct
+    # odometry look like 60 % slip, and an honesty flag left off makes an
+    # 'honest' run privileged without saying so.
+    print(f'  Honest inputs: velocity={"ON" if getattr(args, "honest_velocity", False) else "off"}'
+          f'  map={"ON" if getattr(args, "honest_map", False) else "off"}'
+          f'  obstacle={"ON" if getattr(args, "honest_obstacle", False) else "off"}'
+          f'  odometry={"ON" if getattr(args, "honest_odometry", False) else "off"}')
+    _enc_req = getattr(args, 'input_encoding', 'gauss')
+    _enc_used = getattr(creature, '_input_encoding', 'gauss')
+    _hw_io_on = getattr(creature, '_snn_io', 'sim') == 'hardware'
+    print(f'  Input encoding: {_enc_used}'
+          + ('  (overridden by --snn-io hardware)' if _hw_io_on else
+             ('' if _enc_req == _enc_used else f'  (requested {_enc_req}, NOT applied)')
+             + ('' if getattr(creature, '_hardware_sensors', False)
+                else '  (standard sensor path: setting has no effect)')))
+    if cb is not None:
+        print(f'  Cerebellum CF mapping: {getattr(cb.config, "leg_map", "legacy")}'
+              + (f'  sign {getattr(cb.config, "cf_sign", 1.0):+g}'
+                 if getattr(cb.config, 'leg_map', 'legacy') != 'legacy' else '')
+              + f'  output {getattr(cb.config, "output_mode", "legacy")}'
+              + (f'  gain {getattr(cb.config, "output_gain", 1.0):g}'
+                 if float(getattr(cb.config, 'output_gain', 1.0)) != 1.0 else '')
+              + (f'  highpass {getattr(cb.config, "output_highpass_steps", 0.0):g}'
+                 if float(getattr(cb.config, 'output_highpass_steps', 0.0)) > 0.0 else '')
+              + ('  attitude-only' if getattr(cb.config, 'attitude_only', False) else ''))
+    else:
+        print('  Cerebellum CF mapping: (no cerebellum)')
+    _io_used = getattr(creature, '_snn_io', 'sim')
+    _io_enc = getattr(creature, '_snn_io_encoding', 'raw')
+    print(f'  SNN IO: {_io_used}'
+          + (f'  (encoding {_io_enc}'
+             + (f' gain {getattr(creature, "_snn_io_gain", 1.0):g}' if _io_enc != 'raw' else ' = bridge')
+             + f', bridge decoding, ramp {getattr(creature, "_snn_io_ramp_s", 40.0):g} s,'
+             f' substeps {getattr(creature, "SNN_SUBSTEPS", "?")})' if _io_used != 'sim' else ''))
+    _sym_rep = getattr(creature, '_symmetric_output_report', None)
+    if _sym_rep:
+        print('  Symmetric output init: ' + ', '.join(
+            f'{k} |R-L| {b:.2f} -> {a:.2f}' for k, (b, a) in _sym_rep.items()))
+    else:
+        print('  Symmetric output init: off')
+    _sc_on = bool(getattr(getattr(creature, 'snn', None), '_synaptic_scaling', False))
+    if _sc_on:
+        _sc_t = getattr(creature.snn, '_scaling_targets', None) or {}
+        print(f'  Synaptic scaling: ON  calls={getattr(creature.snn, "_scaling_calls", 0)}'
+              + ''.join(f'  target_{k}={v:.3f}' for k, v in _sc_t.items()))
+    else:
+        print('  Synaptic scaling: off')
+    _mp_used = getattr(creature, '_snn_motor_path', 'off')
+    if _hw_io_on:
+        print('  SNN motor path: add  weight=1  (forced by --snn-io hardware, as on the bridge)')
+    else:
+        print(f'  SNN motor path: {_mp_used}'
+              + (f'  weight={getattr(creature, "_snn_motor_weight", 1.0):g}' if _mp_used != 'off' else
+                 '  (R-STDP output layer does not reach the joints, #318)'))
+    if _hw_io_on:
+        print('  SNN decoder: push-pull per step  (bridge, via --snn-io hardware)')
+    else:
+        _dec_used = getattr(creature, '_snn_decoder', 'step')
+        print(f'  SNN decoder: {_dec_used}'
+              + (f'  tau={getattr(creature, "_snn_decoder_tau", 30.0):g}'
+                 f'  r_ref={getattr(creature, "_snn_decoder_rref", 0.05):g}' if _dec_used != 'step' else '')
+              + ('' if getattr(args, 'snn_decoder', 'step') == _dec_used
+                 else f'  (requested {args.snn_decoder}, NOT applied)'))
+    print(f'  Ground truth in FLOG: wall_geom '
+          + (f'id={_wall_geom_id} (wall_touch logged)' if _wall_geom_id >= 0
+             else 'NOT FOUND -> wall_touch is ABSENT, contact calibration impossible'))
+    print(f'  timestep={args.timestep}  snn_substeps={args.snn_substeps}'
+          f'  stride={args.stride_mm:.1f}+{args.stride_mm_per_weight:.1f}xweight mm')
+    print(f'  Blocked detector: radius={args.honest_block_radius} m in'
+          f' {args.honest_block_seconds} s, angle={args.honest_block_angle} rad'
+          f'  -> stuck in {int(getattr(creature, "_blk_fired", 0))} of '
+          f'{int(getattr(creature, "_blk_windows", 0))} steps (logged only, not wired)')
     print(f'{"="*65}')
 
     # Close FLOG recorder (flush all buffered data to disk)
@@ -4031,6 +5552,23 @@ def main():
     # Save checkpoints into the run directory (creatures/{name}/{run_id}/)
     ckpt_dir = creature_dir if creature_dir else f'creatures/{args.creature_name.lower()}'
     os.makedirs(ckpt_dir, exist_ok=True)
+
+    # Run configuration for later identification (17.10.2026): full command
+    # line, every parameter, and interventions as applied to the model.
+    try:
+        import json as _json_rc
+        _rc = {
+            'argv': sys.argv,
+            'args': {k: v for k, v in vars(args).items() if not k.startswith('_')},
+            'interventions': getattr(args, '_interventions', []),
+            'flog': flog_path if recorder else None,
+            'steps_done': int(step) + 1 if 'step' in dir() else None,
+        }
+        with open(os.path.join(ckpt_dir, 'run_config.json'), 'w', encoding='utf-8') as _f_rc:
+            _json_rc.dump(_rc, _f_rc, indent=2, default=str)
+        print(f'  Run config: {os.path.join(ckpt_dir, "run_config.json")}')
+    except Exception as _e_rc:
+        print(f'  Run config not written: {_e_rc}')
     snn_file = os.path.join(ckpt_dir, 'snn_state.pt')
     creature.snn.save(snn_file)
     print(f'  SNN saved: {snn_file}')

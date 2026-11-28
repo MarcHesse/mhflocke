@@ -10,13 +10,19 @@ A simulated quadruped learns to refine its locomotion through a 15-step closed-l
 architecture that integrates spiking neural networks, a cerebellar forward model, a central
 pattern generator, embodied emotions, and reward-modulated spike-timing-dependent plasticity
 (R-STDP). The system is a **hybrid by design**: an innate CPG provides the base gait, and the
-SNN + cerebellum learn to refine it on top — closer to how a young animal's brainstem and
+SNN + cerebellum are designed to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.2.3).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.3).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
+
+> **Status in v0.8.3.** In the default configuration the learning path does not yet do what the
+> architecture describes: in simulation the decoded R-STDP output does not reach the joints, the
+> R-STDP timing rule has an inverted sign, and on the Bittle the cerebellum did not make the torso
+> calmer. Each defect has an opt-in repair; see [CHANGELOG.md](CHANGELOG.md). The repairs become
+> defaults in a later release, after a new reference and a hardware test.
 
 > **📄 Paper Checkpoints**
 >
@@ -67,10 +73,12 @@ Operating across nested timescales:
 - **Cognitive layers** — Global Workspace Theory, embodied emotions, episodic memory, drives
 - **Meta-learning loop** — EpisodeAnalyzer, StrategyAdapter, CuriosityExplorer, HypothesisGenerator
 
-The CPG provides a locomotion prior from step 1. As the SNN actor learns, a competence gate
-transitions from ≈90% CPG toward ≈40% CPG / 60% actor — the CPG floor stays at 40% by design,
-so the SNN refines the gait rather than replacing it. The creature walks from the start and
-improves through learning.
+The CPG provides a locomotion prior from step 1. A competence gate damps the CPG command from
+≈90% toward a floor of 40% as the actor proves competence; the SNN adds a correction on top,
+scaled by `motor_scale` (0.3 on the Bittle). The two numbers are not shares of one whole —
+`scripts/analyze_who_steers.py` measures who actually steers. The creature walks from the start;
+whether the added correction improves the gait is measured, not assumed (see the status note
+above).
 
 ## Quick Start
 
@@ -82,7 +90,7 @@ cd mhflocke
 # Install dependencies
 pip install -r requirements.txt
 
-# Train the Bittle on flat ground (OpenCat Trot gait + SNN refinement)
+# Train the Bittle on flat ground (OpenCat Trot gait, SNN + cerebellum on top; see the status note)
 # --neural-cpg is REQUIRED for the Bittle: it loads the OpenCat Trot controller.
 # Without it the SpinalCPG path is used and the robot falls immediately.
 python scripts/train_baby.py --creature-name bittle --neural-cpg \
@@ -130,7 +138,8 @@ The bridge needs `websocket-client`; the live `--dashboard` additionally needs `
 #    Replace <robot-ip> with the Bittle's address on your network.
 python scripts/bridge_bittle_wifi.py --ip <robot-ip>
 
-# 2) Live gait: the innate OpenCat Trot with a fresh SNN learning on top via R-STDP.
+# 2) Live gait: the innate OpenCat Trot with a fresh SNN running on top via R-STDP
+#    (subject to the learning-rule defect in the status note above).
 #    No pre-trained brain needed — intrinsic drives (vestibular, curiosity) supply the reward.
 python scripts/bridge_bittle_wifi.py --ip <robot-ip> --gait-loop --snn --duration 30
 
@@ -143,7 +152,8 @@ python scripts/bridge_bittle_wifi.py --ip <robot-ip> --gait-loop --snn --dashboa
 
 To load a simulation-trained brain instead of learning fresh, pass `--snn-brain <path/to/brain.pt>`
 (sim-to-real transfer is active research — see the note below); `--cerebellum` adds the cerebellar
-drift correction, and `--yaw-pid` closes an IMU yaw loop so the robot compensates mechanical
+module (in the v0.8.3 measurements on the Bittle it did not make the torso calmer than running
+without it, so leave it off for now — see CHANGELOG), and `--yaw-pid` closes an IMU yaw loop so the robot compensates mechanical
 drift, surface, and battery level. The Bittle does **not** self-right from a supine fall — set it
 upright by hand, or pass `--recover` to drive the OpenCat stand posture on side/forward falls
 (learned weights are kept).
@@ -153,7 +163,8 @@ upright by hand, or pass `--recover` to drive the OpenCat stand posture on side/
 > hardware, and the public code reflects work in progress rather than a finished result.
 > A comparison of the Bittle model with the real robot (September 2026) found the simulated
 > stand pose about 11 mm lower than the hardware and a joint model that is stiffer than the
-> real servos; both are documented upstream in
+> real servos. The stand pose was fixed in v0.8.2.4 (knee conversion corrected; stand height
+> now matches the hardware); the joint stiffness is documented upstream in
 > [bittle-mujoco/docs/CONTACT_DIAGNOSTIC.md](https://github.com/MarcHesse/bittle-mujoco/blob/main/docs/CONTACT_DIAGNOSTIC.md)
 > and not yet changed in the model.
 

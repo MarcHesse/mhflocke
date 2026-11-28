@@ -31,8 +31,8 @@ Conversion chain:
 Reference: OpenCatEsp32/src/OpenCat.h, InstinctBittleESP.h
 """
 
-__version__ = "1.2"      # module version (MAJOR.MINOR; MAJOR = contract change)
-#   1.2 (10.10.2026): knee rest angle -55 -> -80, stand knee 85 -> 110 deg.
+__version__ = "2.1"      # module version (MAJOR.MINOR; MAJOR = contract change)
+#   2.1 (10.10.2026): knee rest angle -55 -> -80, stand knee 85 -> 110 deg.
 #   Matches the measured stand height of a real Bittle X in kbalance.
 __logbook__ = 65         # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
@@ -43,7 +43,7 @@ from typing import Optional
 
 import numpy as np
 
-from src.body.opencat_data import GAITS, POSES
+from src.body.opencat_data import GAITS, POSES, BEHAVIOURS
 
 
 # ============================================================
@@ -66,7 +66,8 @@ REST_UPPER = 75    # degrees, indices 8-11
 # whole difference was below the knee, and a constant +25 deg on every knee
 # command reproduced both heights exactly (bittle-mujoco docs/CONTACT_DIAGNOSTIC.md).
 # -80 applies that offset in the conversion itself. The round trip MJCF -> OpenCat
-# uses the same constant, so the angles sent to a real robot are unchanged.
+# (mjcf_ctrl_to_oc_i_cmd, used by the hardware bridge) uses the same constant, so
+# the angles sent to the real robot are unchanged.
 REST_LOWER = -80   # degrees, indices 12-15
 
 # OpenCat servo rotation directions (indices 8-15)
@@ -113,6 +114,25 @@ STAND_CTRL = np.array([
 # OpenCat frame rate: 50 Hz (20 ms per frame)
 FRAME_DT = 0.020
 
+# Behaviour playback timing, taken verbatim from the firmware.
+#
+# skill.h perform() plays a behaviour frame with
+#     transform(frame, angleDataRatio, dutyAngles[DOF + c*frameSize] / 8.0)
+# so the stored speed byte is DIVIDED BY 8 to get transform()'s speedRatio.
+# motion.h transform() then interpolates in
+#     steps = round(maxDiff / speedRatio)
+# and spends delay((DOF - offset) / 2) on each step; behaviours run with
+# offset = firstMotionJoint = 0, so that is delay(8) = 8 ms.
+# After the frame, perform() waits
+#     delay(abs(dutyAngles[DOF + 1 + c*frameSize] * 50))
+# i.e. the stored delay byte times 50 ms.
+#
+# Worked example, 'rc' frame 1: speed byte 32 -> speedRatio 4, travel ~206 deg
+# -> ~51 steps -> ~410 ms. Not a snap: the get-up is slow and deliberate.
+_BEHAVIOUR_STEP_DT = 0.008      # delay((DOF-offset)/2) with DOF=16, offset=0
+_BEHAVIOUR_SPEED_DIV = 8.0      # perform(): speed byte / 8.0
+_BEHAVIOUR_DELAY_UNIT = 0.050   # perform(): delay byte * 50 ms
+
 # Inverse mapping: MJCF actuator index → (oc_index, axis_sign, rest_deg)
 # Derived from GAIT_COL_MAP so sign/rest stay in sync automatically.
 # OC walking DOF live at indices 8-15 (8 = LF_upper, ..., 15 = LR_lower).
@@ -155,11 +175,29 @@ def mjcf_ctrl_to_oc_i_cmd(ctrl) -> str:
     return " ".join(parts)
 
 
+def _mirror_angles16(a: list) -> list:
+    """Swap left and right in a 16-value OpenCat frame.
+
+    Layout (OpenCat DOF order, see opencat_data): 0-3 head/neck/reserved,
+    4-7 shoulders, 8-11 thighs, 12-15 shanks. Within each group of four the
+    order is right-front, left-front, right-rear, left-rear, so mirroring swaps
+    the pairs (0,1) and (2,3) of every group -- and negates the head yaw, which
+    points the other way once the body does.
+    """
+    m = list(a)
+    for base in (4, 8, 12):
+        m[base], m[base + 1] = a[base + 1], a[base]
+        m[base + 2], m[base + 3] = a[base + 3], a[base + 2]
+    m[0] = -a[0]          # head pan follows the mirrored body
+    return m
+
+
 class Mode(Enum):
     """Controller operating mode."""
-    IDLE = auto()     # holding current position
-    POSE = auto()     # transitioning to a static pose
-    GAIT = auto()     # cycling through gait frames
+    IDLE = auto()      # holding current position
+    POSE = auto()      # transitioning to a static pose
+    GAIT = auto()      # cycling through gait frames
+    BEHAVIOUR = auto() # playing a one-shot frame sequence (get-up, roll)
 
 
 def _oc_deg_to_mjcf_rad(oc_degrees: float, rest_deg: float,
@@ -226,6 +264,11 @@ class OpenCatController:
         self._mode = Mode.IDLE
         self._current_ctrl = STAND_CTRL.copy()
 
+        # Pose lock: while True, compute() does not pull the controller back
+        # into GAIT. Set by set_pose(lock=True), cleared by set_gait() and
+        # reset(). See the note in compute() for why this exists.
+        self._pose_lock = False
+
         # Gait state
         self._gait_name: Optional[str] = None
         self._gait_frames: Optional[np.ndarray] = None
@@ -248,6 +291,16 @@ class OpenCatController:
         self._target_pose: Optional[np.ndarray] = None
         self._pose_blend = 0.0      # 0..1 transition progress
         self._pose_speed = 2.0      # blend per second
+
+        # Behaviour state (one-shot asymmetric sequences: 'rc', 'rl', ...)
+        self._behaviour_name: Optional[str] = None
+        self._behaviour_frames: Optional[np.ndarray] = None
+        self._behaviour_durations: Optional[list] = None
+        self._behaviour_delays: Optional[list] = None
+        self._behaviour_start: Optional[np.ndarray] = None
+        self._behaviour_idx = 0
+        self._behaviour_t = 0.0
+        self._behaviour_done = True
 
         # Maturation (gradual amplitude ramp-up)
         self._maturation = 0.0
@@ -286,15 +339,23 @@ class OpenCatController:
         self._gait_frames = self._gait_cache[name]
         self._freq_scale = freq_scale
         self._amp_scale = amp_scale
+        self._pose_lock = False      # asking for a gait releases a held pose
+        self._behaviour_done = True  # and interrupts a running behaviour
         self._mode = Mode.GAIT
         # Keep current phase for smooth transitions between gaits
 
-    def set_pose(self, name: str, speed: float = 2.0):
+    def set_pose(self, name: str, speed: float = 2.0, lock: bool = False):
         """Transition to a static pose.
 
         Args:
             name: Pose name from OpenCat (e.g. 'sit', 'rest', 'balance').
             speed: Transition speed (blend units per second, 2.0 = 0.5s).
+            lock: Hold the pose until set_gait() releases it. Without this the
+                gait resumes the moment the blend completes, because _step_pose
+                ends in IDLE and compute() then restores GAIT. A recovery
+                sequence needs the body to STAY folded between its stages, so
+                the caller driving such a sequence passes lock=True. Default
+                False keeps every existing set_pose call behaving as before.
         """
         if name == 'stand':
             self._target_pose = STAND_CTRL.copy()
@@ -306,7 +367,106 @@ class OpenCatController:
 
         self._pose_blend = 0.0
         self._pose_speed = speed
+        self._pose_lock = bool(lock)
         self._mode = Mode.POSE
+
+    def set_behaviour(self, name: str, speed: float = 1.0, start_frame: int = 0,
+                      mirror: bool = False):
+        """Play a one-shot behaviour sequence (e.g. 'rc' = get up after a fall).
+
+        Behaviours are the only OpenCat skills that are left-right ASYMMETRIC,
+        and therefore the only ones that can roll the body over. Every entry in
+        POSES is symmetric, so 'dropped' -> 'up' can fold and push but never
+        flip: a supine robot just waves its legs. 'rc' is what the firmware
+        itself runs when the IMU reports a flip (reaction.h,
+        IMU_EXCEPTION_FLIPPED).
+
+        The stored angles are divided by `angle_ratio` to fit in int8, so they
+        are multiplied back here. Skipping that gives half the motion, which
+        never tips the body.
+
+        Args:
+            name: behaviour name from BEHAVIOURS ('rc', 'rl', 'dropRec').
+            speed: playback rate multiplier; >1 plays faster.
+            start_frame: skip to this frame. 'rc' has two distinct phases: frames
+                0-1 are ASYMMETRIC (the roll from the back onto the side) and
+                frames 2-4 are SYMMETRIC (all four legs under the body, then the
+                push up). Observed on hardware: the robot rolls onto its side
+                first and is then shot upright. Starting at frame 2 tests the
+                second phase alone, from a body already lying on its side.
+
+        The sequence runs to its end and then holds the last frame; `behaviour_done`
+        reports when it has finished. set_gait() interrupts it.
+        """
+        if name not in BEHAVIOURS:
+            raise ValueError(
+                f"Unknown behaviour '{name}'. Available: {sorted(BEHAVIOURS)}")
+        spec = BEHAVIOURS[name]
+        ratio = float(spec.get('angle_ratio', 1))
+        speeds_raw = []
+
+        frames, durations, delays = [], [], []
+        for row in spec['frames']:
+            angles16 = [v * ratio for v in row[:16]]
+            if mirror:
+                # Swap left and right so the sequence rolls the OTHER way. From
+                # a body on its side there are two ways home and only one works;
+                # the firmware mirrors behaviours at random for exactly this
+                # reason (skill.h loadBySkillName, comment: "such as failed
+                # fall-recovering against a wall"). Measured 23.08.2026 without
+                # it: from upright=0.31 the unmirrored 'rc' rolled the robot ONTO
+                # ITS BACK (-0.98) instead of onto its feet, and it stayed there.
+                angles16 = _mirror_angles16(angles16)
+            frames.append(_convert_pose(angles16))
+            # The last two values in a behaviour row are TRANSITION SPEED and
+            # DELAY -- stated in skill.h perform(): "the last two in the row are
+            # transition speed and delay". The two after that are triggerAxis
+            # and triggerAngle: the firmware WAITS at such a frame until the IMU
+            # crosses the given angle (max 2 s). 'rc' carries zeros there, so no
+            # trigger is needed here; other behaviours do use it.
+            speeds_raw.append(max(1.0, float(row[16])) / _BEHAVIOUR_SPEED_DIV)
+            delays.append(abs(float(row[17])) * _BEHAVIOUR_DELAY_UNIT)
+
+        # Durations need the travel distance, so they are computed against the
+        # preceding frame (the first against the current control position).
+        durations = []
+        prev = self._current_ctrl
+        for i, f in enumerate(frames):
+            max_diff_deg = float(np.max(np.abs(np.degrees(f - prev))))
+            steps = max(1.0, max_diff_deg / speeds_raw[i])
+            durations.append(steps * _BEHAVIOUR_STEP_DT / max(speed, 1e-3))
+            prev = f
+
+        self._behaviour_name = name
+        self._behaviour_frames = np.array(frames)
+        self._behaviour_durations = durations
+        self._behaviour_delays = delays
+        self._behaviour_start = self._current_ctrl.copy()
+        self._behaviour_idx = max(0, min(int(start_frame), len(frames) - 1))
+        self._behaviour_t = 0.0
+        self._behaviour_done = False
+        self._pose_lock = False          # behaviour owns the body now
+        self._mode = Mode.BEHAVIOUR
+
+    def abort_behaviour(self):
+        """Stop a running behaviour immediately and hold the current position.
+
+        The firmware does this: skill.h perform() breaks out of the frame loop as
+        soon as the FLIPPED exception clears during 'rc' -- the get-up ends the
+        moment the robot is up, not when the frames run out. Without it the
+        remaining frames keep playing against a body that is already standing and
+        push it back over, which is exactly what the 22.08.2026 test runs showed:
+        four cycles of getting up and being knocked down again by the tail of the
+        very sequence that had just worked.
+        """
+        self._behaviour_done = True
+        self._behaviour_frames = None
+        self._mode = Mode.IDLE
+
+    @property
+    def behaviour_done(self) -> bool:
+        """True when no behaviour is running or the sequence has finished."""
+        return self._behaviour_done
 
     def set_steering(self, value: float):
         """Set left/right steering bias (-1.0 to 1.0)."""
@@ -331,6 +491,8 @@ class OpenCatController:
             self._current_ctrl = self._step_gait(dt)
         elif self._mode == Mode.POSE:
             self._current_ctrl = self._step_pose(dt)
+        elif self._mode == Mode.BEHAVIOUR:
+            self._current_ctrl = self._step_behaviour(dt)
         # Mode.IDLE: keep self._current_ctrl unchanged
 
         return self._current_ctrl.copy()
@@ -354,6 +516,7 @@ class OpenCatController:
         self._maturation = 0.0
         self._step_count = 0
         self._steering = 0.0
+        self._pose_lock = False
 
     # ---- Properties ----
 
@@ -552,6 +715,39 @@ class OpenCatController:
             self._gait_cache[turn_name] = _precompute_gait(turn_name)
         return self._gait_cache[turn_name]
 
+    def _step_behaviour(self, dt: float) -> np.ndarray:
+        """Advance a one-shot behaviour sequence, frame by frame.
+
+        Frames are held for their own duration and interpolated into, rather
+        than snapped to: a get-up depends on momentum, and jumping the joints
+        discontinuously makes the physics solver do something other than what
+        the firmware does. On the last frame the sequence stops and holds.
+        """
+        if self._behaviour_frames is None:
+            self._behaviour_done = True
+            return self._current_ctrl
+
+        n = len(self._behaviour_frames)
+        self._behaviour_t += dt
+        hold = self._behaviour_durations[self._behaviour_idx]
+        pause = self._behaviour_delays[self._behaviour_idx]
+
+        if self._behaviour_t >= hold + pause:
+            self._behaviour_t -= (hold + pause)
+            if self._behaviour_idx + 1 >= n:
+                self._behaviour_done = True
+                return self._behaviour_frames[-1].copy()
+            self._behaviour_idx += 1
+            hold = self._behaviour_durations[self._behaviour_idx]
+
+        target = self._behaviour_frames[self._behaviour_idx]
+        prev = (self._behaviour_frames[self._behaviour_idx - 1]
+                if self._behaviour_idx > 0 else self._behaviour_start)
+        # Cosine ease, matching motion.h: dutyAng = target + (1+cos(pi*s/steps))/2 * diff
+        a = min(1.0, self._behaviour_t / max(hold, 1e-6))
+        w = (1.0 - math.cos(math.pi * a)) / 2.0
+        return prev * (1.0 - w) + target * w
+
     def _step_pose(self, dt: float) -> np.ndarray:
         """Blend toward target pose."""
         self._pose_blend = min(1.0, self._pose_blend + self._pose_speed * dt)
@@ -594,7 +790,26 @@ class OpenCatController:
         self._amp_scale = amp_scale
         self._steering = steering
 
-        if self._mode != Mode.GAIT and self._gait_frames is not None:
+        # A gait is the default mode: any caller asking for a control value gets
+        # walking unless something explicitly holds a pose. Until v2.0 this reset
+        # was unconditional, which made set_pose() unusable through this entry
+        # point -- POSE was restored to GAIT on the very next tick, one control
+        # step later. The fall-recovery sequence in train_baby drives the
+        # controller through compute(), so its set_pose('dropped') / set_pose('up')
+        # calls never reached the joints: the robot kept trotting while down.
+        # Measured consequence in run v043_1787318871_24932 (60k steps, 21.08.2026):
+        # one fall at frame 31236, no recovery for the remaining 28.7k steps,
+        # upright 52% of the run.
+        # _pose_lock is what a multi-stage sequence sets; without it the gait
+        # would resume the moment a blend finishes (_step_pose ends in IDLE),
+        # i.e. between 'dropped' and 'up'. A BEHAVIOUR holds the body outright:
+        # not only while it plays, but after it ends, because a get-up that did
+        # not work leaves a robot lying down -- and trotting on the ground is
+        # never the right next move. Only set_gait() leaves this mode.
+        if self._mode == Mode.BEHAVIOUR:
+            return self.step_delta(dt)
+        if (self._mode != Mode.GAIT and self._gait_frames is not None
+                and not self._pose_lock):
             self._mode = Mode.GAIT
 
         return self.step_delta(dt)

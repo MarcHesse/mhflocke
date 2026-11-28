@@ -16,7 +16,20 @@ v0.5.0: Per-population Izhikevich (a,b,c,d) parameters + recovery variable u.
          Issue #106: Performance optimizations (torch.no_grad, pre-alloc).
 """
 
-__version__ = "0.5.3"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.5"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.5 (17.10.2026): SNNConfig.rstdp_w_max (default 1.0 = unchanged): bound
+#   of R-STDP weights (+-w_max). snn_builder creates motor_hidden -> output
+#   with 0.8-1.5, so the first R-STDP step clips everything above 1.0.
+#   0.5.5 (17.10.2026): SNNConfig.stdp_causal (default False = unchanged).
+#   Logbook #339: the eligibility update d_elig = s[pre]*trace[post] -
+#   s[post]*trace[pre] potentiates post-before-pre and depresses
+#   pre-before-post -- the reverse of causal STDP. Measured with
+#   scripts/probe_rstdp.py: rewarding joint 0's push neuron for firing
+#   weakened its inputs (-30 %). stdp_causal=True uses
+#   d_elig = s[post]*trace[pre] - s[pre]*trace[post].
+#   0.5.4 (11.10.2026): optional synaptic scaling after R-STDP
+#   (_synaptic_scaling = True), default off = unchanged. See
+#   _apply_synaptic_scaling() and logbook #318.
 __logbook__ = 22          # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
@@ -135,6 +148,22 @@ class SNNConfig:
     # verbraucht wird (bisher fest 0.3).
     eligibility_decay: Optional[float] = None
     eligibility_consume: float = 0.3
+
+    # Sign of the STDP timing rule in the eligibility (17.10.2026, #339).
+    # False (default, unchanged): d_elig = s[pre]*trace[post] - s[post]*trace[pre]
+    #   -> post-before-pre potentiates, pre-before-post depresses (anti-causal).
+    # True: d_elig = s[post]*trace[pre] - s[pre]*trace[post]
+    #   -> pre-before-post potentiates (causal STDP, Bi & Poo 1998).
+    stdp_causal: bool = False
+
+    # Bound of R-STDP weights (17.10.2026, #339): excitatory [0, w_max],
+    # inhibitory [-w_max, 0]. Default 1.0 = unchanged.
+    rstdp_w_max: float = 1.0
+    # If set (e.g. ('motor_hidden', 'output')), rstdp_w_max applies only to
+    # that projection; every other synapse keeps the bound 1.0. Measured
+    # (#340): a global w_max of 3 lets motor_hidden -> motor_hidden grow by
+    # +432 in 10k steps and other joints start to drift.
+    rstdp_w_max_projection: Optional[Tuple[str, str]] = None
 
     # Neuromodulators
     neuromod_enabled: bool = True
@@ -542,6 +571,8 @@ class SNNController:
             # d_elig = spike[pre] * trace[post] - spike[post] * trace[pre]
             d_elig = (sf[pre_idx] * self._trace[post_idx] -
                       sf[post_idx] * self._trace[pre_idx])
+            if self.config.stdp_causal:
+                d_elig = -d_elig   # #339: pre-before-post potentiates
             # Eigene Zeitkonstante: die Eligibility wartet auf Belohnung, der
             # Spurspeicher oben misst Koinzidenz. Zwei Rollen, zwei Konstanten.
             self._eligibility.mul_(self._elig_decay).add_(d_elig)
@@ -595,6 +626,8 @@ class SNNController:
             post_idx = self._weight_indices[1]
             d_elig = (sf[pre_idx] * self._trace[post_idx] -
                       sf[post_idx] * self._trace[pre_idx])
+            if self.config.stdp_causal:
+                d_elig = -d_elig   # #339
             self._eligibility.mul_(self._elig_decay).add_(d_elig)
 
     # ========================================================================
@@ -660,17 +693,120 @@ class SNNController:
 
         self._weight_values = self._weight_values + dw
 
+        _wmax = float(getattr(self.config, 'rstdp_w_max', 1.0))
         exc_mask = self.neuron_types[self._weight_indices[0]] > 0
-        self._weight_values = torch.where(
-            exc_mask,
-            self._weight_values.clamp(min=0.0, max=1.0),
-            self._weight_values.clamp(min=-1.0, max=0.0)
-        )
+        _proj = getattr(self.config, 'rstdp_w_max_projection', None)
+        if _proj is not None and _wmax != 1.0:
+            # per-synapse bound: w_max on the named projection, 1.0 elsewhere
+            key = (id(self._weight_indices), int(self._n_synapses), tuple(_proj))
+            if getattr(self, '_wmax_mask_key', None) != key:
+                n = self.config.n_neurons
+                m_src = torch.zeros(n, dtype=torch.bool, device=self.device)
+                m_dst = torch.zeros(n, dtype=torch.bool, device=self.device)
+                if _proj[0] in self.populations and _proj[1] in self.populations:
+                    m_src[self.populations[_proj[0]]] = True
+                    m_dst[self.populations[_proj[1]]] = True
+                self._wmax_mask = m_src[self._weight_indices[0]] & m_dst[self._weight_indices[1]]
+                self._wmax_mask_key = key
+            bound = torch.where(self._wmax_mask,
+                                torch.full_like(self._weight_values, _wmax),
+                                torch.ones_like(self._weight_values))
+            self._weight_values = torch.where(
+                exc_mask,
+                torch.minimum(self._weight_values.clamp(min=0.0), bound),
+                torch.maximum(self._weight_values.clamp(max=0.0), -bound))
+        else:
+            self._weight_values = torch.where(
+                exc_mask,
+                self._weight_values.clamp(min=0.0, max=_wmax),
+                self._weight_values.clamp(min=-_wmax, max=0.0)
+            )
+
+        if getattr(self, '_synaptic_scaling', False):
+            self._apply_synaptic_scaling()
 
         self._eligibility *= getattr(self.config, 'eligibility_consume', 0.3)
 
         # Update weight representation — mark dirty, rebuild lazily in next forward()
         self._dense_weights_dirty = True
+
+    def _apply_synaptic_scaling(self):
+        """Multiplicative synaptic scaling on one projection (11.10.2026, #318).
+
+        Measured (scripts/analyze_output_symmetry.py, Bittle, 50k): R-STDP only
+        changes motor_hidden -> output (input and granule cells are protected),
+        and there the left/right difference of the summed input grows about
+        fourfold (6.3 -> 25-27), with and without the motor path connected --
+        so it is not driven by consequences of movement but by the rule itself
+        (what is slightly stronger fires more and is strengthened further). The
+        push-pull balance also shifts towards the pull neurons on both sides.
+
+        Biology: homeostatic synaptic scaling (Turrigiano et al. 1998) scales
+        all excitatory inputs of a neuron multiplicatively so its total drive
+        stays at a set point, while the RELATIVE weights -- what the neuron has
+        learned to listen to -- are kept. The Izhikevich path has no working
+        homeostasis (_homeostatic_update zeroes adaptation for izh neurons).
+
+        Here: for every neuron of the target population, the summed excitatory
+        weight from the source population is scaled to a common target, and
+        the summed inhibitory weight (absolute) to another common target. The
+        targets are the means over the target population at the first call.
+        A static left/right offset cannot persist (no neuron can be stronger in
+        total than its mirror), an input-dependent one can (different neurons
+        can weight different inputs).
+
+        Defaults: source 'motor_hidden', target 'output' (the R-STDP pathway).
+        """
+        src_name = getattr(self, '_scaling_source', 'motor_hidden')
+        tgt_name = getattr(self, '_scaling_target', 'output')
+        if src_name not in self.populations or tgt_name not in self.populations:
+            return
+        if self._weight_indices is None or self._n_synapses == 0:
+            return
+        n = self.config.n_neurons
+        pre = self._weight_indices[0]
+        post = self._weight_indices[1]
+
+        # Projection mask, rebuilt whenever synaptogenesis changed the synapses
+        key = (id(self._weight_indices), int(self._n_synapses))
+        if getattr(self, '_scaling_mask_key', None) != key:
+            is_src = torch.zeros(n, dtype=torch.bool, device=self.device)
+            is_tgt = torch.zeros(n, dtype=torch.bool, device=self.device)
+            is_src[self.populations[src_name]] = True
+            is_tgt[self.populations[tgt_name]] = True
+            self._scaling_mask = is_src[pre] & is_tgt[post]
+            self._scaling_mask_key = key
+        proj = self._scaling_mask
+        if not bool(proj.any()):
+            return
+
+        tgt_ids = self.populations[tgt_name]
+        w = self._weight_values
+        if not hasattr(self, '_scaling_targets') or self._scaling_targets is None:
+            self._scaling_targets = {}
+        for kind, sel in (('exc', proj & (w > 0)), ('inh', proj & (w < 0))):
+            if not bool(sel.any()):
+                continue
+            sums = torch.zeros(n, device=self.device, dtype=self.dtype)
+            sums.scatter_add_(0, post[sel], w[sel].abs())
+            if kind not in self._scaling_targets:
+                s_t = sums[tgt_ids]
+                s_t = s_t[s_t > 0]
+                if s_t.numel() == 0:
+                    continue
+                self._scaling_targets[kind] = float(s_t.mean())
+            target = self._scaling_targets[kind]
+            factor = torch.ones(n, device=self.device, dtype=self.dtype)
+            nz = sums > 0
+            factor[nz] = target / sums[nz]
+            w[sel] = w[sel] * factor[post[sel]]
+
+        # Same bounds as R-STDP. Scaling up can push single weights past the
+        # bound; the clamp then leaves that neuron slightly under its target.
+        exc_mask = self.neuron_types[pre] > 0
+        self._weight_values = torch.where(
+            exc_mask, w.clamp(min=0.0, max=1.0), w.clamp(min=-1.0, max=0.0))
+        self._scaling_calls = getattr(self, '_scaling_calls', 0) + 1
 
     def apply_surrogate_gradient_step(self, loss: torch.Tensor):
         """One BPTT step with Surrogate Gradients. R-STDP remains primary."""

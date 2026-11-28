@@ -115,10 +115,10 @@ NEURAL_P_REWIRE = 0.05
 # LLM API Keys — loaded from environment variables
 # ============================================================
 # Set in .env file or export before running:
-#   export GEMINI_API_KEY=AIza...
-#   export GROQ_API_KEY=gsk_...
-#   export MISTRAL_API_KEY=RXVe...
-#   export OPENROUTER_API_KEY=sk-or-...
+#   export GEMINI_API_KEY=<your-key>
+#   export GROQ_API_KEY=<your-key>
+#   export MISTRAL_API_KEY=<your-key>
+#   export OPENROUTER_API_KEY=<your-key>
 #
 # Get free keys:
 #   Gemini:      https://aistudio.google.com

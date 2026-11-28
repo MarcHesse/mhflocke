@@ -15,11 +15,92 @@ Joint order in gait frames:
 DO NOT EDIT — regenerate from InstinctBittleESP.h if needed.
 """
 
-__version__ = "1.0"      # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "1.1"      # module version (MAJOR.MINOR; MAJOR = contract change)
 __logbook__ = 64         # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
 # fmt: off
+
+# ---------------------------------------------------------------------------
+# BEHAVIOURS -- the third skill format, and the one that gets a fallen robot up
+# ---------------------------------------------------------------------------
+# OpenCat stores three kinds of skill, distinguished by the first header byte
+# (`period` in skill.h): 1 = posture, >1 = gait, <-1 = behaviour.
+#
+# Behaviours are what POSES and GAITS cannot express: a SEQUENCE of asymmetric
+# whole-body frames. Every entry in POSES is left-right symmetric, so no pose
+# and no sequence of poses can produce a roll moment -- which is why a supine
+# Bittle folding and pushing ('dropped' -> 'up') only waves its legs over an
+# upside-down body. `rc` breaks the symmetry (frame 1: -88 vs -43, 67 vs 100,
+# 42 vs -35): the robot braces on one side and flips itself over.
+#
+# HEADER (7 bytes for a behaviour, skill.h formatSkill/dataLen):
+#   [period, expected_roll, expected_pitch, angle_ratio, loop_start, loop_end,
+#    loop_cycles]
+#   period      -- negative; abs(period) = number of frames
+#   angle_ratio -- 1 or 2. Angles whose magnitude exceeds 127 do not fit in an
+#                  int8, so the WHOLE skill is stored halved and must be
+#                  MULTIPLIED back. `rc` has ratio 2: its -88 is really -176
+#                  degrees. Porting it without the multiplication yields half
+#                  the motion, which never tips the body -- and looks like a
+#                  physics problem rather than a units problem.
+#   loop_*      -- the repeating section (start row, end row, cycles).
+#
+# FRAME: 16 joint angles (DOF) + 4 trailing parameters (skill.h: frameSize =
+# DOF + 4 for behaviours). The four are NOT yet verified against motion.h --
+# from the data they look like [duration, delay, trigger_axis, trigger_angle]
+# (e.g. `ff` carries 64, 0, 1, 90 and `bf` 0, 0, -1, 110). Treated here as
+# timing only; see BEHAVIOUR_PARAM_NOTE.
+#
+# Angles below are RAW as stored -- apply angle_ratio when using them.
+
+BEHAVIOUR_PARAM_NOTE = (
+    "The 4 trailing values per frame are read as [duration, delay, _, _]. "
+    "Verified against skill.h frame layout only, NOT against motion.h playback. "
+    "Timing may be off; the joint angles are exact."
+)
+
+BEHAVIOURS = {
+    # Recovery from a fall -- what the firmware runs on IMU_EXCEPTION_FLIPPED
+    # (reaction.h: strcpy(newCmd, "rc")). THIS IS THE GET-UP.
+    'rc': {
+        'header': [-5, 0, 0, 2, 0, 0, 0],
+        'angle_ratio': 2,
+        'frames': [
+            [0, 0, 0, 0, 0, 0, 0, 0, -88, -43, 67, 100, 42, -35, 42, 42, 32, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, -83, -88, 100, 60, 42, 42, 42, 50, 32, 0, 0, 0],
+            [-8, -20, -11, 0, -1, -1, 0, 0, 18, 18, 22, 22, -14, -14, -13, -13, 16, 10, 0, 0],
+            [-8, -20, -11, 0, -1, -1, 0, 0, 18, 18, 18, 18, -14, -14, -14, -14, 8, 10, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 15, 15, 15, 15, 15, 15, 15, 15, 8, 0, 0, 0],
+        ],
+    },
+    # Roll over. Byte-for-byte identical to 'flip' in InstinctBittleESP.h.
+    'rl': {
+        'header': [-6, 0, 0, 2, 0, 4, 0],
+        'angle_ratio': 2,
+        'frames': [
+            [-15, 0, 0, 0, 15, -8, -8, 15, 32, 1, -2, 35, -25, 47, 45, -23, 32, 2, 0, 0],
+            [15, -40, 22, 0, -2, -2, 1, 1, 3, -48, 51, 1, 42, 46, 40, 42, 16, 1, 0, 0],
+            [15, -40, 22, 0, -2, -2, 1, 1, -84, -48, 55, 90, 42, -28, 60, 42, 48, 0, 0, 0],
+            [15, -40, 22, 0, -2, -2, 1, 1, -84, -76, 60, 90, 42, 19, 60, 42, 48, 0, 0, 0],
+            [15, -40, 22, 0, -2, -2, 1, 1, 35, 35, 35, 35, -28, -28, -28, -28, 16, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 15, 15, 15, 15, 15, 15, 15, 15, 8, 0, 0, 0],
+        ],
+    },
+    # Recovery from the 'dropped' fold specifically -- shorter, gentler, and
+    # symmetric apart from frames 2-3. Belly-down case.
+    'dropRec': {
+        'header': [-4, 0, 0, 1, 0, 0, 0],
+        'angle_ratio': 1,
+        'frames': [
+            [20, 40, 0, 0, 5, 5, 3, 3, 19, 19, 45, 45, -22, -22, 5, 5, 64, 0, 0, 0],
+            [20, 40, 0, 0, 5, 5, 3, 3, 53, 19, 45, 45, -40, -22, 5, 5, 16, 0, 0, 0],
+            [20, 40, 0, 0, 5, 5, 3, 3, 53, 43, 45, 45, -28, -31, 5, 5, 16, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 30, 30, 30, 30, 30, 30, 30, 30, 16, 0, 0, 0],
+        ],
+    },
+}
+
 POSES = {
     'balance': [0, 0, 0, 0, 0, 0, 0, 0, 30, 30, 30, 30, 30, 30, 30, 30],
     'buttUp': [20, 40, 0, 0, 5, 5, 3, 3, 90, 90, 45, 45, -60, -60, 5, 5],

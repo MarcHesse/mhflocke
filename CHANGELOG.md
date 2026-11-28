@@ -2,6 +2,92 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.3 — Shared SNN I/O, diagnostics, and known defects in the learning path (2026-11-28)
+
+No default changes: every new switch is off unless set, and the canonical 10k run reproduces the
+v0.8.2.4 reference exactly (0.535 m / PCI 0.0339 / PF->PkC 0.4394 / correction 0.0225). What this
+release adds is a set of measurements that show where the learning path does not do what it is
+described to do, and opt-in switches that repair each point. The repairs are not defaults yet:
+they change every run and the hardware bridge, and need a new reference and a hardware test first.
+
+**Note on v0.8.2.4:** the published v0.8.2.4 tree did not reproduce its own reference. Several
+modules (among them `mujoco_creature.py`, `opencat_controller.py`, `opencat_data.py`,
+`spatial_map.py` and `creatures/bittle/profile.json`) had not been carried over from the
+development tree, and the canonical 10k run gave 0.537 m / PCI 0.1186 instead of
+0.535 m / 0.0339. v0.8.3 is synced in full; the canonical run reproduces the reference in both
+trees.
+
+### Known defects found (not fixed by default)
+
+1. **The simulator discarded the decoded SNN output** (since v0.4.1). In the motor path,
+   `CerebellarLearning.compute_corrections()` receives the decoded R-STDP output but never uses
+   it, so in simulation only the cerebellar correction reached the joints. The Bittle hardware
+   bridge adds the decoded output directly and is not affected. `--snn-io hardware` runs the
+   simulator with the bridge's encoding, decoding and motor path (new shared module
+   `src/brain/snn_io.py`); `--snn-motor-path add` connects the output without the rest.
+2. **The STDP timing sign in the eligibility trace is inverted.** `d_elig = s[pre]*trace[post] -
+   s[post]*trace[pre]` potentiates post-before-pre and depresses pre-before-post, the reverse of
+   causal STDP. Measured with `scripts/probe_rstdp.py` (network only, known reward for one joint's
+   push neuron): the rewarded neuron's inputs fell by 30-44 %, the unrewarded one's by 5-7 %; with
+   the sign reversed the picture mirrors (rewarded -2 to -4 %, unrewarded -26 to -47 %). R-STDP so
+   far learned against its own learning signal. `--rstdp-causal` uses the causal sign
+   (`SNNConfig.stdp_causal`).
+3. **The R-STDP pathway barely reaches the output.** The Bittle network has one push and one pull
+   output neuron per joint; under normal input they fire about once in 30 control steps, mostly
+   from noise, and `motor_hidden` fires in ~0.2 % of substeps. The R-STDP weight bound of 1.0
+   clips `motor_hidden -> output` weights created at 0.8-1.5. And the push-pull decoder counts
+   one spike per substep as full scale, which Izhikevich neurons do not reach (about one in five
+   under very strong drive), so the bridge's 0.3 rad maximum was in practice 0.06 rad.
+   Switches: `--mh-tonic`, `--rstdp-w-max` with `--rstdp-w-max-mh-out`, `--snn-io-full-scale`.
+   With these and `--rstdp-causal`, the isolated test shows R-STDP moving the rewarded joint and
+   only that joint, with a sham reward moving nothing.
+4. **The cerebellum passes its own error signal to the joints.** Purkinje calcium from each
+   climbing-fibre pulse enters the output to the deep nuclei, and the rebound follows a few steps
+   later: the joints receive a kick and a counter-kick at 20 Hz (balance pulse and forward-model
+   pulse), larger than anything learned. The legacy climbing-fibre joint mapping also swaps roll
+   and pitch on the Bittle. Switches: `--cb-output pf` (output from the learned parallel-fibre
+   drive only), `--cb-leg-map bittle`, `--cb-output-gain`, `--cb-highpass-steps`,
+   `--cb-attitude-only`. On the Bittle, no tested cerebellum variant made the torso calmer than no
+   cerebellum (3 seeds); running the bridge without `--cerebellum` is recommended for now.
+5. **The default simulator input code carries no gait phase.** With one rate-coded neuron per
+   channel the mossy fibres hold almost no information about the gait (R^2 0.01, measured with
+   `scripts/probe_granule_phase.py`). The bridge code reaches the granule cells (0.58); a new
+   ON/OFF code, rest = silence and each sign on its own neuron, reaches 0.75-0.80:
+   `--snn-io hardware --snn-io-encoding onoff`.
+
+Not shown: that the system learns something useful from its intrinsic signal. With all repairs
+on, the R-STDP output changes the simulated gait, but in a drift test (one side weakened with
+`--servo-gain`, 3 seeds) it did not learn to walk straighter from vestibular discomfort.
+
+### New switches (all off by default)
+
+`--snn-io {sim,hardware}`, `--snn-io-encoding {raw,unsigned,onoff}`, `--snn-io-gain`,
+`--snn-io-ramp-s`, `--snn-io-full-scale`, `--snn-motor-path {off,add}`, `--snn-motor-weight`,
+`--snn-decoder {step,ema}`, `--input-encoding {gauss,linear}`, `--synaptic-scaling`,
+`--symmetric-output-init`, `--rstdp-causal`, `--rstdp-w-max`, `--rstdp-w-max-mh-out`,
+`--mh-tonic`, `--cb-leg-map`, `--cb-cf-sign`, `--cb-output`, `--cb-output-gain`,
+`--cb-highpass-steps`, `--cb-attitude-only`, `--vestibular-yaw-threshold`,
+`--vestibular-yaw-gain`, `--vestibular-yaw-tau`. Model perturbations for tests:
+`--servo-offset IDX:DEG` (servo calibration error) and `--servo-gain IDX:FACTOR` (weak servo),
+both applied to the loaded model only.
+
+### Run records
+
+Every run writes `run_config.json` into its directory: command line, all parameters, and any
+model perturbation with the values the model holds afterwards. Dense FLOG frames gain
+`cb_corr`, `rstdp_corr` (per-joint corrections) and `cpg_sc` (CPG phase); rich frames gain
+`asym_rstdp`.
+
+### New analysis tools
+
+`probe_rstdp.py` (R-STDP with a known reward), `probe_granule_phase.py`, `probe_output_drive.py`,
+`probe_joint_to_attitude.py`, `analyze_correction_timing.py`, `analyze_cerebellum_benefit.py`,
+`analyze_course_drift.py`, `analyze_output_symmetry.py`, `count_population_synapses.py`,
+`evaluate_cb_decision.py`, `evaluate_drift_decision.py`; `analyze_who_steers.py` now labels the
+cerebellar share correctly.
+
+Package version stamps: all eight markers now carry `0.8.3`.
+
 ## v0.8.2.4 — Bittle knee conversion corrected (2026-10-10)
 
 One change to how OpenCat angles become MuJoCo joint targets, and it alters every gait and pose

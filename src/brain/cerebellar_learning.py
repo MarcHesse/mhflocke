@@ -9,7 +9,32 @@ v0.5.0: DCN Rebound Burst Detection (Issue #104).
          Ref: Gauck & Jaeger 2000, Aizenman & Bhatt 2003.
 """
 
-__version__ = "0.5.0"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.2"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.2 (17.10.2026): config.attitude_only (default False = unchanged).
+#   Logbook #333: with leg_map 'bittle' the shoulders still received climbing
+#   fibres from yaw (diagonal, legacy), the forward model (joint prediction
+#   error) and the velocity error; cf_sign only acts on the knee targets. For a
+#   clean test of attitude learning: only attitude climbing fibres (roll,
+#   pitch, lateral, vestibular, height), forward-model/yaw/velocity/obstacle CF
+#   off, and corrections only on the knees (Bittle order: odd actuators).
+#   0.5.1 (11.10.2026): optional Bittle climbing-fibre mapping
+#   (config.leg_map = 'bittle', config.cf_sign), default 'legacy' = unchanged.
+#   Logbook #323: the legacy mapping sends roll errors to front/rear shoulders
+#   and pitch errors to right/left knees on the Bittle; measured with
+#   scripts/probe_joint_to_attitude.py, both move the OTHER axis.
+#   Same day: config.output_mode = 'pf' -- PkC output to the DCN from the
+#   learned parallel-fibre drive only; calcium only gates plasticity. Default
+#   'legacy' = unchanged. Logbook #324: in legacy mode every climbing-fibre
+#   pulse kicks the joints (calcium -> DCN drop) and the rebound kicks them back
+#   7 steps later, at 20 Hz (balance pulse step%50==0, forward-model pulse
+#   step%50==25), larger than anything learned.
+#   Same day: config.output_gain (default 1.0 = unchanged) multiplies the
+#   corrections before the clip. Logbook #328/#329: with 'pf' the learned,
+#   gait-locked correction plateaus at ~0.0025 rad (200k), too small to act.
+#   Same day: config.output_highpass_steps (default 0 = off) subtracts a slow
+#   moving average of each joint's correction. Logbook #330: with 'pf' and
+#   gain 10 a static per-joint offset (random push/pull PF imbalance, ~0.02
+#   rad) dominated the learned gait-locked part (~0.01 rad) and tilted the body.
 __logbook__ = 23          # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
@@ -67,6 +92,36 @@ class CerebellarConfig:
     da_ltp_modulation: float = 1.0       # DA boosts LTP (reward reinforces good patterns)
     da_ltd_suppression: float = 0.5       # DA suppresses LTD (reward protects from error correction)
 
+    # --- Climbing-fibre joint mapping (11.10.2026, logbook #323) ---
+    # 'legacy': leg grouping by list position (leg < 2 = one side, leg % 2 =
+    #           front/back), roll on the first joint, pitch on the second.
+    #           Written for another leg order and a body with abduction joints.
+    # 'bittle': roll and pitch on the knees, grouped as measured on the model.
+    leg_map: str = 'legacy'
+    # +1 / -1: which way a climbing fibre on the push PkC turns into a joint
+    # correction is not derived here; the sign is tested, not assumed.
+    cf_sign: float = 1.0
+    # PkC -> DCN output (11.10.2026, logbook #324):
+    # 'legacy': apical*0.3 + calcium*0.5 + soma activity*0.2 -- the climbing
+    #           fibre's calcium drives the motor output directly.
+    # 'pf':     apical (parallel-fibre drive, the learned part) only, with
+    #           weight 1.0 instead of 0.3, then the same clamp/normalisation;
+    #           calcium still gates LTD/LTP.
+    output_mode: str = 'legacy'
+    # Multiplies the corrections in compute_corrections() before the clip
+    # (11.10.2026, logbook #329). 1.0 = unchanged.
+    output_gain: float = 1.0
+    # High-pass on the corrections (11.10.2026, logbook #330): subtract an
+    # exponential moving average with this time constant in cerebellar steps
+    # (one per control step). 0 = off. Keep it well above the gait period
+    # (Bittle ~480 control steps), e.g. 2500 = 5 s at 500 Hz.
+    output_highpass_steps: float = 0.0
+    # Attitude-only cerebellum (17.10.2026, logbook #333). Requires
+    # leg_map 'bittle'. True: climbing fibres only from attitude errors
+    # (roll, pitch, lateral, vestibular, height); forward-model, yaw,
+    # velocity and obstacle CF off; corrections only on the knees.
+    attitude_only: bool = False
+
 
 # ============================================================================
 # INFERIOR OLIVE — Climbing Fiber Error Signal
@@ -106,6 +161,30 @@ class InferiorOlive:
     Each Purkinje cell gets a CF: positive = error present, 0 = no error.
     The magnitude encodes error severity.
     """
+
+    # Bittle actuator order: 0 RF_sh, 1 RF_kn, 2 LF_sh, 3 LF_kn,
+    #                        4 RR_sh, 5 RR_kn, 6 LR_sh, 7 LR_kn.
+    # Measured (probe_joint_to_attitude.py, +0.1 rad, stand pose):
+    #   knees right +  -> roll -1.21 deg   knees left +  -> roll +1.21 deg
+    #   knees front +  -> pitch -0.80 deg  knees rear +  -> pitch +0.75 deg
+    #   (each with < 0.01 deg on the other axis).
+    # Entries are (actuator, direction) of the correction that LOWERS a
+    # positive error.
+    _BITTLE_ROLL = ((1, 1.0), (5, 1.0), (3, -1.0), (7, -1.0))
+    _BITTLE_PITCH = ((1, 1.0), (3, 1.0), (5, -1.0), (7, -1.0))
+
+    def _bittle_map(self) -> bool:
+        return getattr(self.config, 'leg_map', 'legacy') == 'bittle'
+
+    def _apply_targets(self, cf: np.ndarray, targets, err: float, scale: float):
+        """Climbing fibre onto push or pull PkC of each target joint."""
+        s = float(getattr(self.config, 'cf_sign', 1.0))
+        for j, d in targets:
+            e = err * d * scale * s
+            push, pull = 2 * j, 2 * j + 1
+            if pull < self.n_pkc:
+                cf[push] = max(cf[push], max(0.0, e))
+                cf[pull] = max(cf[pull], max(0.0, -e))
 
     def __init__(self, n_actuators: int, config: CerebellarConfig):
         self.n_actuators = n_actuators
@@ -221,6 +300,9 @@ class InferiorOlive:
         # Forward model accumulation runs EVERY step (Issue #71 fix).
         # Only the CF signal generation is pulsed.
         motor_pred_pulse = (step % 50 == 25)  # offset from balance pulse
+        _att_only = bool(getattr(self.config, 'attitude_only', False))
+        if _att_only:
+            motor_pred_pulse = False   # #333: no forward-model CF
         self._accumulate_forward_model(sensor_data, motor_pred_pulse, cf)
 
         if not balance_pulse and not velocity_pulse:
@@ -241,7 +323,9 @@ class InferiorOlive:
         if balance_pulse:
             # 1. ROLL → left/right leg correction
             roll_err = np.clip(roll / 0.3, -1.0, 1.0)
-            if abs(roll_err) > self.config.cf_threshold:
+            if abs(roll_err) > self.config.cf_threshold and self._bittle_map():
+                self._apply_targets(cf, self._BITTLE_ROLL, roll_err, 0.5)
+            elif abs(roll_err) > self.config.cf_threshold:
                 for leg in range(n_legs):
                     base = leg * jpleg * 2
                     side = -1.0 if leg < 2 else 1.0
@@ -252,7 +336,9 @@ class InferiorOlive:
 
             # 2. PITCH → front/rear correction
             pitch_err = np.clip(pitch / 0.3, -1.0, 1.0)
-            if abs(pitch_err) > self.config.cf_threshold:
+            if abs(pitch_err) > self.config.cf_threshold and self._bittle_map():
+                self._apply_targets(cf, self._BITTLE_PITCH, pitch_err, 0.3)
+            elif abs(pitch_err) > self.config.cf_threshold:
                 for leg in range(n_legs):
                     front_back = -1.0 if leg % 2 == 0 else 1.0
                     err = pitch_err * front_back * 0.3
@@ -273,7 +359,7 @@ class InferiorOlive:
 
             # 4. YAW → diagonal hip correction
             yaw_err = np.clip(yaw_rate / 1.0, -1.0, 1.0)
-            if abs(yaw_err) > self.config.cf_threshold:
+            if abs(yaw_err) > self.config.cf_threshold and not _att_only:
                 for leg in range(n_legs):
                     base = leg * jpleg * 2
                     diag = 1.0 if leg in [0, 3] else -1.0
@@ -284,7 +370,9 @@ class InferiorOlive:
 
             # 5. LATERAL DRIFT → push opposite
             lat_err = np.clip(lat_vel / 0.5, -1.0, 1.0)
-            if abs(lat_err) > self.config.cf_threshold:
+            if abs(lat_err) > self.config.cf_threshold and self._bittle_map():
+                self._apply_targets(cf, self._BITTLE_ROLL, lat_err, 0.2)
+            elif abs(lat_err) > self.config.cf_threshold:
                 for leg in range(n_legs):
                     base = leg * jpleg * 2
                     side = -1.0 if leg < 2 else 1.0
@@ -294,7 +382,7 @@ class InferiorOlive:
                         cf[base + 1] = max(cf[base + 1], max(0.0, -err))
 
         # 6. VELOCITY ERROR → "you should be moving"
-        if velocity_pulse:
+        if velocity_pulse and not _att_only:
             desired_vel = sensor_data.get('desired_velocity', 0.0)
             actual_vel = sensor_data.get('forward_velocity', 0.0)
             if desired_vel > 0:
@@ -340,7 +428,9 @@ class InferiorOlive:
             vest_err = abs(roll_accel) + abs(pitch_accel)
             self._vestibular_error = float(vest_err)
 
-            if abs(roll_accel) > self.config.cf_threshold:
+            if abs(roll_accel) > self.config.cf_threshold and self._bittle_map():
+                self._apply_targets(cf, self._BITTLE_ROLL, roll_accel, 0.4)
+            elif abs(roll_accel) > self.config.cf_threshold:
                 for leg in range(n_legs):
                     base = leg * jpleg * 2
                     side = -1.0 if leg < 2 else 1.0
@@ -349,7 +439,9 @@ class InferiorOlive:
                         cf[base] = max(cf[base], max(0.0, err))
                         cf[base + 1] = max(cf[base + 1], max(0.0, -err))
 
-            if abs(pitch_accel) > self.config.cf_threshold:
+            if abs(pitch_accel) > self.config.cf_threshold and self._bittle_map():
+                self._apply_targets(cf, self._BITTLE_PITCH, pitch_accel, 0.3)
+            elif abs(pitch_accel) > self.config.cf_threshold:
                 for leg in range(n_legs):
                     front_back = -1.0 if leg % 2 == 0 else 1.0
                     err = pitch_accel * front_back * 0.3
@@ -422,7 +514,7 @@ class InferiorOlive:
         obstacle_dist = sensor_data.get('obstacle_distance', -1.0)
         self._obstacle_cf = 0.0  # for logging
 
-        if obstacle_dist >= 0 and obstacle_dist < 4.0:
+        if obstacle_dist >= 0 and obstacle_dist < 4.0 and not _att_only:
             n_legs = 4
             jpleg = self.n_actuators // n_legs
 
@@ -932,9 +1024,14 @@ class CerebellarLearning:
         pkc_state = self._pkc_layer.get_compartment_state()
         # Graded PkC output: combine apical (PF drive) + calcium (CF drive)
         # Calcium is the key differentiator — it's high only where CF fires
-        pkc_graded = (pkc_state['apical'].abs() * 0.3 +
-                      pkc_state['calcium'] * 0.5 +
-                      self._pkc_layer.activity * 0.2)
+        if getattr(self.config, 'output_mode', 'legacy') == 'pf':
+            # Learned part only (#324). Without the calcium and soma terms the
+            # climbing fibre no longer kicks the DCN; it only teaches.
+            pkc_graded = pkc_state['apical'].abs()
+        else:
+            pkc_graded = (pkc_state['apical'].abs() * 0.3 +
+                          pkc_state['calcium'] * 0.5 +
+                          self._pkc_layer.activity * 0.2)
         # Normalize to 0..1 range
         pkc_graded = pkc_graded.clamp(0.0, 1.5) / 1.5
 
@@ -1022,6 +1119,25 @@ class CerebellarLearning:
                 corrections[j] = (dcn[push_idx] - dcn[pull_idx]) * mix
             elif push_idx < len(dcn):
                 corrections[j] = dcn[push_idx] * mix
+
+        if bool(getattr(self.config, 'attitude_only', False)):
+            # #333: only the knees carry attitude-learned corrections
+            # (Bittle order RF_sh, RF_kn, LF_sh, LF_kn, ...: knees = odd).
+            corrections[0::2] = 0.0
+
+        _hp = float(getattr(self.config, 'output_highpass_steps', 0.0))
+        if _hp > 0.0:
+            # DCN baseline adaptation: remove the slow per-joint offset, keep
+            # what changes faster (the gait-locked part).
+            if getattr(self, '_corr_baseline', None) is None:
+                self._corr_baseline = corrections.copy()
+            else:
+                self._corr_baseline += (corrections - self._corr_baseline) / _hp
+            corrections = corrections - self._corr_baseline
+
+        _gain = float(getattr(self.config, 'output_gain', 1.0))
+        if _gain != 1.0:
+            corrections = corrections * _gain
 
         # Pure SNN mode: full range [-1, 1] (no CPG base to correct)
         # CPG mode: corrections up to ±0.5 (was ±0.3, too restrictive for terrain)

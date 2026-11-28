@@ -970,6 +970,20 @@ class CognitiveBrain:
 
         r = float(vest + curi + empw + prop + scnt)
         self._intrinsic_reward = r
+        # 06.09.2026: keep the breakdown, not just the sum. All five terms were
+        # computed here and then discarded, so every run so far recorded WHAT the
+        # learning signal was but never WHAT IT CONSISTED OF -- in a project whose
+        # whole premise is intrinsic learning. train_baby.py already had the FLOG
+        # fields and a `if _irc:` guard reading this attribute; the attribute simply
+        # never existed, so the guard was always false and the fields never written.
+        # Cheap: one dict per step, no computation added.
+        self._intrinsic_components = {
+            'vestibular': float(vest),
+            'curiosity': float(curi),
+            'empowerment': float(empw),
+            'proprio': float(prop),
+            'scent': float(scnt),
+        }
         return r
 
     def _hebbian_step(self):
