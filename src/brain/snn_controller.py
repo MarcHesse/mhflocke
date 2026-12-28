@@ -16,7 +16,7 @@ v0.5.0: Per-population Izhikevich (a,b,c,d) parameters + recovery variable u.
          Issue #106: Performance optimizations (torch.no_grad, pre-alloc).
 """
 
-__version__ = "0.5.8"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.9"     # module version (MAJOR.MINOR; MAJOR = contract change)
 #   0.5.6 (23.12.2026): freeze_weights() / weights_checksum() / verify_frozen_weights()
 #   for control runs without learning (Logbook #376). Not frozen = unchanged.
 #   0.5.5 (17.10.2026): SNNConfig.rstdp_w_max (default 1.0 = unchanged): bound
@@ -340,6 +340,14 @@ class SNNController:
             raise RuntimeError('SNN weights are frozen, but something tried to write them')
         self.__dict__['_weight_values'] = value
 
+    def bound_weights(self):
+        """Apply the bounds of the first R-STDP step now, without learning anything (#462)."""
+        if self._weight_values is not None and self._n_synapses > 0:
+            self._clip_weights()
+            if getattr(self, '_synaptic_scaling', False):
+                self._apply_synaptic_scaling()
+            self._rebuild_sparse_weights()
+
     def freeze_weights(self):
         """Hold all synapses and weights for the rest of the run.
 
@@ -348,11 +356,7 @@ class SNNController:
         """
         if self._weights_frozen:
             return
-        if self._weight_values is not None and self._n_synapses > 0:
-            self._clip_weights()
-            if getattr(self, '_synaptic_scaling', False):
-                self._apply_synaptic_scaling()
-            self._rebuild_sparse_weights()
+        self.bound_weights()
         self._weights_frozen = True
         self._frozen_checksum = self.weights_checksum()
 

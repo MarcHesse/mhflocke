@@ -55,7 +55,9 @@ Usage:
 Author: MH-FLOCKE Level 15 v0.4.3
 """
 
-__version__ = "0.8.24"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+__version__ = "0.8.25"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+#   0.8.25 (28.12.2026, PATCH: new switches, default off = bit-identical): --freeze-weights snn or
+#   cerebellum, --same-start (#462). The gate is described as what it is: a measure of time upright.
 #   0.8.24 (28.12.2026, PATCH: recording only): FLOG field dream_error (#461).
 #   0.8.23 (28.12.2026, PATCH: text only): help for every switch, the banner shows the package version.
 #   0.8.22 (27.12.2026, PATCH: new switches, default off = bit-identical):
@@ -671,7 +673,12 @@ def restore_servo_gain(model, interventions):
 
 
 class CompetenceGate:
-    """Competence-gated CPG->Actor handoff. Resolves Issue #45.
+    """Lowers the stroke of the innate gait while the body stays upright (Issue #45).
+
+    The value is called actor_competence, but it measures time upright and nothing else: it does
+    not ask whether the network learned or helped. An untrained, frozen network reaches 1.0 in the
+    same 2000 steps (#462). It is no evidence of learning, and nothing takes over the stroke that
+    the gait gives up. The hardware bridge has no such gate (--no-competence-gate).
     
     v0.6.0: Pure IMU gate. Only uses signals available on real hardware:
     upright (from IMU accelerometer) and fall detection. No velocity,
@@ -1272,12 +1279,17 @@ def main():
                              'output neurons (bilateral joint pairs). Both projections are '
                              'protected from R-STDP, so their birth asymmetry otherwise stays '
                              'for the whole run. Default off.')
-    parser.add_argument('--freeze-weights', action='store_true',
+    parser.add_argument('--freeze-weights', nargs='?', const='all', default=None, choices=['all', 'snn', 'cerebellum'],
                         help='Logbook #376: control group. All connections of the controlling '
                              'network keep their value for the whole run: SNN weights and '
                              'synapses, cerebellar PF-PkC and course weights, learned gains of '
                              'the olive. Checked by a checksum. World model, memory, '
-                             'neuromodulators and the competence gate still adapt.')
+                             'neuromodulators and the competence gate still adapt. With snn or cerebellum '
+                             'only that part is held and the other one learns (#462).')
+    parser.add_argument('--same-start', action='store_true',
+                        help='Control experiments (#462): apply the bounds of the first learning step before the '
+                             'run, as --freeze-weights does, so that learning and frozen runs start '
+                             'from identical weights. Check the first checksum of both runs.')
     parser.add_argument('--freeze-weights-at', type=int, default=0, metavar='N',
                         help='Logbook #425: learn until step N, then hold every connection as '
                              '--freeze-weights does. Shows what was stored. 0 = off.')
@@ -2277,7 +2289,7 @@ def main():
             print(f'  Motor overlays: SNN at {_ms:.0%}, reflexes OFF, spinal segments OFF, '
                   'OpenCat balance ON')
 
-    print(f'\n  -- Phase 2: Competence-Gated Handoff --')
+    print(f'\n  -- Phase 2: Stability Gate of the Innate Gait --')
     gate = CompetenceGate(grow_rate=0.0005, shrink_rate=0.0002,
                           cpg_min=0.40, cpg_max=0.9, upright_threshold=0.6)
     print(f'  Gate: CPG {gate.cpg_max:.0%} -> {gate.cpg_min:.0%} | pure IMU'
@@ -3073,11 +3085,18 @@ def main():
             print(f'  \u26a0 Live dashboard disabled ({_dash_e}); run continues normally')
 
     # Control group (#376): after building, resuming and all init options, before step one.
-    if args.freeze_weights:
+    if args.freeze_weights == 'cerebellum' and not cb:
+        raise SystemExit('--freeze-weights cerebellum: this run has no cerebellum')
+    if args.same_start:
+        creature.snn.bound_weights()
+    if args.freeze_weights in ('all', 'snn'):
         creature.snn.freeze_weights()
-        if cb:
-            cb.freeze_weights()
-        print('  Weights: FROZEN (--freeze-weights): SNN, cerebellum, no synapse growth')
+    if args.freeze_weights in ('all', 'cerebellum') and cb:
+        cb.freeze_weights()
+    if args.freeze_weights:
+        print('  Weights: FROZEN (--freeze-weights): ' + {
+            'all': 'SNN, cerebellum, no synapse growth', 'snn': 'SNN, no synapse growth; the cerebellum learns',
+            'cerebellum': 'cerebellum; the SNN learns'}[args.freeze_weights])
     _snn_crc_start = creature.snn.weights_checksum()
     _cb_crc_start = cb.weights_checksum() if cb else 0
 
@@ -6085,7 +6104,7 @@ def main():
         print(f'  Wall hits: {wall_episode_count}  (episodic resets)')
     print(f'  Best upright streak: {best_upright_streak}')
     gs = gate.get_stats()
-    print(f'  Actor competence: {gs["actor_competence"]:.3f}')
+    print(f'  Actor competence: {gs["actor_competence"]:.3f}   (time upright, no evidence of learning)')
     print(f'  Final CPG weight: {gs["cpg_weight"]:.0%}')
     pci_status = 'ABOVE' if last_pci > 0.31 else 'BELOW'
     print(f'  Final PCI: {last_pci:.4f} ({pci_status})')
@@ -6155,8 +6174,8 @@ def main():
         print('  Synaptic scaling: off')
     if creature.snn._weights_frozen:
         creature.snn.verify_frozen_weights()
-        if cb:
-            cb.verify_frozen_weights()
+    if cb and cb._weights_frozen:
+        cb.verify_frozen_weights()
     if _obstacles:
         print(f'  Obstacle course: {_obstacles.trial} of {_obstacles.total} approaches done'
               + (f', avoidance zone {_avoid_crc} -> {_avoid_zone.checksum()}, held in the test: '
@@ -6175,7 +6194,8 @@ def main():
     _crc_line = f'SNN {_snn_crc_start:08x} -> {creature.snn.weights_checksum():08x}'
     if cb:
         _crc_line += f'  cerebellum {_cb_crc_start:08x} -> {cb.weights_checksum():08x}'
-    _w_state = ('FROZEN, verified' if args.freeze_weights else
+    _w_state = ('FROZEN, verified' if args.freeze_weights == 'all' else
+                f'{args.freeze_weights} FROZEN, verified, the rest learning' if args.freeze_weights else
                 f'FROZEN from step {args.freeze_weights_at}, verified' if args.freeze_weights_at else 'learning')
     print(f'  Weights: {_w_state}  checksum {_crc_line}')
     _mp_used = getattr(creature, '_snn_motor_path', 'off')

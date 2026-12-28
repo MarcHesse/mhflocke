@@ -10,7 +10,7 @@ Usage:
     python scripts/render_bittle.py creatures/bittle/v043_.../training_log.bin --speed 3
 """
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __logbook__ = 155
 
 import sys, os
@@ -30,7 +30,8 @@ except ImportError:
 
 BITTLE_XML = os.path.join(os.path.dirname(__file__), "..", "creatures", "bittle", "scene_mhflocke.xml")
 FLOG_MAGIC = b'FLOG'
-VERSION = 'v0.8.1'  # single source for the on-screen version (title card + dashboard)
+from src import __version__ as _PACKAGE_VERSION
+VERSION = f'v{_PACKAGE_VERSION}'  # single source for the on-screen version (title card + dashboard)
 
 
 def write_frame(pipe, img):
@@ -169,7 +170,7 @@ def render_end_card(w, h, fps, dur, pipe, stats):
         lines = [
             f'Distance: {stats.get("max_distance", 0):.2f}m  \u00b7  Falls: {stats.get("falls", 0)}',
             f'Best upright streak: {stats.get("best_upright_streak", 0):,}',
-            f'Actor competence: {stats.get("actor_competence", 0):.3f}  \u00b7  CPG: {stats.get("cpg_weight", 0):.0%}',
+            f'Stability: {stats.get("actor_competence", 0):.3f}  \u00b7  innate gait at {stats.get("cpg_weight", 0):.0%} of full stroke',
             f'Architecture: Izhikevich SNN + CPG + R-STDP + Cerebellum',
             '',
             'Paper: DOI 10.5281/zenodo.19336894',

@@ -2,6 +2,36 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.4.2 — Two displays that claimed too much, and finer control runs (2026-12-28)
+
+A second outside review showed that `actor_competence` reaches 100 % with frozen weights. Following
+it up brought to light a worse mistake in the displays. Behaviour is unchanged: the 10k run is
+identical in its results and in the checksums of the weights.
+
+- **"CPG 40 % / SNN 60 %" was wrong.** The video overlay and the reel renderer showed
+  `1 - cpg_weight` as the share of the network, the reel with the caption "the brain takes over".
+  Nothing takes over. The gate lowers the stroke of the innate gait, and by default the R-STDP output
+  does not even reach the simulated joints. Videos rendered with earlier versions carry the wrong
+  bar. The displays now show the stroke of the innate gait and no share of the network.
+- **Actor competence is time upright.** The gate never asks whether the network learned or helped.
+  A frozen network reaches 1.0 in the same 2,000 steps. The name stays in code and logs, the
+  displays say "Stability". The version on the title card now follows the package. The README listed the handoff to the actor among the learned parts;
+  that was wrong and is corrected.
+- **What the gate does** (10,000 steps, one seed, Linux): 0.53 m with the gate, 1.14 m without it
+  (`--no-competence-gate`), 0.54 m with the gate and frozen weights. In the default configuration
+  learning does not make the simulated Bittle walk farther.
+
+New switches for control runs, off by default: `--freeze-weights snn` and `--freeze-weights
+cerebellum` hold one part while the other learns. `--same-start` applies the weight bounds of the
+first learning step before the run. Without it a learning run starts with about one synapse in eight
+above the bound (they are cut after two control steps), so its first checksum differs from that of a frozen
+run. World model, memory, neuromodulators and the gate keep adapting in frozen runs: they are a
+control for the weights, not an animal that cannot learn.
+
+Tests: three new ones in `tests/test_freeze_weights.py`.
+
+Package version stamps: all eight markers now carry `0.8.4.2`.
+
 ## v0.8.4.1 — A placeholder removed, the integration level named as what it is (2026-12-28)
 
 An outside review of the code found a value that was not measured, and a label that promised too

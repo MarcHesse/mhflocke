@@ -7,7 +7,7 @@ PIL-based dashboard overlay for video rendering.
 to the Bittle-only naming. go2_dashboard.py remains as a back-compat shim.)
 """
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 __logbook__ = 152
 
 import gc
@@ -106,35 +106,28 @@ def _glass(w, h, radius=6):
 # ═══════════════════════════════════════════════════════════
 
 def _widget_cpg_mix(w, h, s):
-    """CPG/SNN mix gauge with competence bar."""
+    """Stroke of the innate gait and the stability that sets it.
+
+    Until 0.5.1 this widget showed 1 - cpg_weight as the share of the SNN. It is not: nothing takes
+    over the stroke that the gait gives up (#462). scripts/analyze_who_steers.py measures shares.
+    """
     panel, d = _glass(w, h)
-    cpg = s.get('cpg_weight', 0.9)
-    snn = 1.0 - cpg
-    comp = s.get('actor_competence', 0.0)
-    snn_mix = s.get('snn_mix', 0.0)
+    cpg = s.get('cpg_weight')
+    upright = s.get('actor_competence')
 
-    d.text((12, 6), 'CPG / SNN MIX', fill=(*CYAN, 240), font=_f(15, True))
+    d.text((12, 6), 'INNATE GAIT', fill=(*CYAN, 240), font=_f(15, True))
+    d.text((12, 26), '\u2014' if cpg is None else f'{cpg:.0%}', fill=(*ORANGE, 255), font=_f(32, True))
+    d.text((100, 42), 'of full stroke', fill=(*GREY, 200), font=_f(12))
 
-    # Big numbers
-    d.text((12, 26), f'{cpg:.0%}', fill=(*ORANGE, 255), font=_f(32, True))
-    d.text((100, 34), 'CPG', fill=(*GREY, 200), font=_f(12))
-    d.text((w // 2 + 10, 26), f'{snn:.0%}', fill=(*CYAN, 255), font=_f(32, True))
-    d.text((w // 2 + 98, 34), 'SNN', fill=(*GREY, 200), font=_f(12))
-
-    # Mix bar
     bar_y, bar_h, bx, bw = 66, 12, 12, w - 24
     d.rounded_rectangle([(bx, bar_y), (bx + bw, bar_y + bar_h)],
                         radius=4, fill=(*BAR_BG, 200))
-    cpg_px = max(2, int(bw * cpg))
-    d.rounded_rectangle([(bx, bar_y), (bx + cpg_px, bar_y + bar_h)],
-                        radius=4, fill=(*ORANGE, 220))
-    if bw - cpg_px > 2:
-        d.rounded_rectangle([(bx + cpg_px, bar_y), (bx + bw, bar_y + bar_h)],
-                            radius=4, fill=(*CYAN, 220))
+    if cpg is not None:
+        d.rounded_rectangle([(bx, bar_y), (bx + max(2, int(bw * cpg)), bar_y + bar_h)],
+                            radius=4, fill=(*ORANGE, 220))
 
-    # Competence + SNN mix on same line
-    d.text((12, 84), f'Competence: {comp:.3f}', fill=(*ICE, 200), font=_f(12))
-    d.text((w // 2, 84), f'SNN mix: {snn_mix:.3f}', fill=(*ICE, 200), font=_f(12))
+    d.text((12, 84), 'Stability: ' + ('\u2014' if upright is None else f'{upright:.3f}'),
+           fill=(*ICE, 200), font=_f(12))
     return panel
 
 
@@ -660,7 +653,7 @@ def _widget_step(w, h, s):
     if ball_ep > 0:
         d.text((10, 70), f'Episode #{ball_ep}', fill=(*PINK, 220), font=_f(11))
     elif dev_comp > 0:
-        d.text((10, 70), f'Dev comp: {dev_comp:.3f}', fill=(*ICE, 200), font=_f(11))
+        d.text((10, 70), f'Maturity: {dev_comp:.3f}', fill=(*ICE, 200), font=_f(11))
     if dev_perturb > 0:
         d.text((10, 86), f'Perturb: {dev_perturb:.3f}', fill=(*ORANGE, 180), font=_f(11))
     return panel
@@ -901,7 +894,7 @@ class BittleDashboardOverlay:
     Memory-safe: all PIL images explicitly closed after use.
 
     Layout:
-      Right column: Brain 3D (large!) + CPG/SNN + Behavior/Emotion
+      Right column: Brain 3D (large!) + innate gait + Behavior/Emotion
       Bottom bar: Distance, Falls, Sensory, Valence/Arousal, PCI, Step
       Scene: Scent markers + steering arrow
     """

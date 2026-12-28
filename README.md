@@ -13,12 +13,12 @@ pattern generator, embodied emotions, and reward-modulated spike-timing-dependen
 SNN + cerebellum are designed to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.4.1).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.4.2).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
 
-> **Status in v0.8.4.1.** In the default configuration the learning path does not yet do what the
+> **Status in v0.8.4.2.** In the default configuration the learning path does not yet do what the
 > architecture describes: in simulation the decoded R-STDP output does not reach the joints, the
 > R-STDP timing rule has an inverted sign, several modules compute values that nobody reads, and
 > on the Bittle the cerebellum did not make the torso calmer. Each defect has an opt-in repair;
@@ -44,13 +44,18 @@ adapt is central to the project:
 
 **Hardwired (programmed, present "from birth"):** the CPG gait oscillator, spinal reflexes
 (righting, cross-extension, terrain), vestibular/light reflexes, the run-and-tumble navigation
-state machine, the drive/behaviour planner, and the competence gate. The SNN does **not**
-generate the gait — the CPG does.
+state machine, the drive/behaviour planner, and the stability gate that lowers the stroke of the
+gait. The SNN does **not** generate the gait — the CPG does.
 
 **Learned (adapts through experience):** the SNN weights via R-STDP, the cerebellar correction
-(Marr-Albus-Ito, climbing-fibre error → Purkinje learning), the CPG→actor handoff as the actor
-proves competence, Hebbian co-activation, world-model prediction, emotional state, and
-activity-dependent synaptogenesis.
+(Marr-Albus-Ito, climbing-fibre error → Purkinje learning), Hebbian co-activation, world-model
+prediction, emotional state, and activity-dependent synaptogenesis.
+
+**Changing weights are not a learned skill.** In the default run the weights change, but the R-STDP
+output does not reach the joints, and a run with frozen weights walks as far (0.54 m against 0.53 m
+in 10,000 steps, one seed, Linux). Whether a part adds something has to be shown against a control
+run: `--freeze-weights` holds all weights, `--freeze-weights snn` or `cerebellum` holds one part, and
+`--same-start` gives both runs identical weights at the start.
 
 **With `--whole`:** the rules by which the animal picks a target (curiosity, play, fear, one action
 at a time) are hardwired. Learned are what it fears, the map of the place, what it expects where,
@@ -78,15 +83,18 @@ HEBBIAN → DREAM MODE → NEUROMODULATION
 Operating across nested timescales:
 
 - **Spinal reflexes** (every step) — posture maintenance, stretch reflexes
-- **Central Pattern Generator** — innate gait, competence-gated blending with the learned actor
+- **Central Pattern Generator** — innate gait, its stroke set by a stability gate
 - **Cerebellar forward model** — Marr-Albus-Ito framework, prediction-error-driven corrections
 - **SNN with R-STDP** — Izhikevich neurons (≈535–756 depending on sensor configuration), reward-modulated STDP
 - **Cognitive layers** — Global Workspace Theory, embodied emotions, episodic memory, drives
 - **Meta-learning loop** — EpisodeAnalyzer, StrategyAdapter, CuriosityExplorer, HypothesisGenerator
 
-The CPG provides a locomotion prior from step 1. A competence gate damps the CPG command from
-≈90% toward a floor of 40% as the actor proves competence; the SNN adds a correction on top,
-scaled by `motor_scale` (0.3 on the Bittle). The two numbers are not shares of one whole —
+The CPG provides a locomotion prior from step 1. A gate lowers the CPG command from ≈90% to 40% of
+its full stroke while the body stays upright. In code and logs its value is called
+`actor_competence`; it measures time upright, reaches 1.0 with a frozen network too, and nothing
+takes over the stroke that the gait gives up. `--no-competence-gate` keeps the full stroke, as the
+hardware bridge does. The network adds a correction on top, scaled by `motor_scale` (0.3 on the
+Bittle). Stroke and correction are not shares of one whole —
 `scripts/analyze_who_steers.py` measures who actually steers. The creature walks from the start;
 whether the added correction improves the gait is measured, not assumed (see the status note
 above).

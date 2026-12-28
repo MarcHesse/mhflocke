@@ -6,7 +6,7 @@ brain.pt, run folder or log of this repository is touched.
     py -3.11 tests/test_freeze_weights.py        (also works with pytest)
 """
 
-__version__ = "1.0"
+__version__ = "1.1"
 __logbook__ = 376
 import json
 import os
@@ -206,6 +206,40 @@ def test_run_frozen():
         assert code == 0, out[-400:]
         assert len(frames) > 5 and all(f == frames[0] and f[0] == 1 for f in frames), frames
         assert 'FROZEN, verified' in out
+
+
+def test_run_holds_one_part():
+    """--freeze-weights snn or cerebellum: that part stays, the other one learns (#462)."""
+    for part, held, moving in (('snn', 1, 2), ('cerebellum', 2, 1)):
+        code, out, frames = run('plain', ARGS + ['--freeze-weights', part])
+        assert code == 0, out[-400:]
+        assert len({f[held] for f in frames}) == 1 and len({f[moving] for f in frames}) > 5, (part, frames[:3])
+        assert f'{part} FROZEN, verified, the rest learning' in out
+
+
+def test_run_same_start():
+    """--same-start: learning and frozen runs begin with identical weights (#462)."""
+    def start(*extra):
+        code, out, _ = run('plain', ARGS + list(extra))
+        assert code == 0, out[-400:]
+        return out.split('checksum SNN ')[1].split(' ->')[0], out.split('cerebellum ')[-1][:8]
+    assert start('--same-start') == start('--same-start', '--freeze-weights')
+    assert start() != start('--freeze-weights'), 'without the switch they differ, which is why it exists'
+
+
+def test_stability_gate_is_no_measure_of_learning():
+    """It reaches 1.0 for anything that stays upright, so no display may call it the share of the network."""
+    from train_baby import CompetenceGate
+    gate = CompetenceGate()
+    for i in range(6000):
+        gate.update(i, 0.0, False, 1.0)
+    assert gate.actor_competence == 1.0 and abs(gate.cpg_weight - gate.cpg_min) < 1e-9
+    for name in ('src/viz/bittle_dashboard.py', 'scripts/render_insta_reel_bittle.py', 'src/viz/flog_dashboard.html'):
+        with open(os.path.join(ROOT, name), encoding='utf-8') as f:
+            text = f.read()
+        for claim in ('1 - cpg', '1.0 - cpg', 'brain takes over', 'CPG / SNN MIX', 'SNN Actor vs CPG'):
+            shown = [l for l in text.splitlines() if claim in l and 'widget showed' not in l]
+            assert not shown, (name, claim, shown[:1])
 
 
 def test_run_ends_on_unknown_writer():

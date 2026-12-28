@@ -4,7 +4,7 @@ MH-FLOCKE — Instagram Reel Renderer for BITTLE (9:16, 1080x1920)
 ================================================================
 LINEAR single-pass playback of the whole FLOG (like render_bittle.py), so the
 data sonification (sonify_flog.py) syncs perfectly — same convention as the main
-video. Robot hero + hook text + behaviour caption + live neuron band + CPG->SNN bar,
+video. Robot hero + hook text + behaviour caption + live neuron band + bar of the gait stroke,
 then a CTA end card.
 
 Clean look (collision hidden, headlight brightened). No title card (hook is on the
@@ -17,7 +17,7 @@ Sound (SAME speed!):
         --speed 5 --title-dur 0 --end-dur 4 --mux creatures/bittle/v043_1781448987/training_log_insta_bittle.mp4
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __logbook__ = 158
 
 import sys, os, time, struct, json, subprocess, argparse, gc
@@ -219,16 +219,13 @@ def main():
         _band_lbl = f'{n_spiking} neurons firing' if n_spiking is not None else f'{n_neurons} neurons'
         _ctext(d, cx, BRAIN_Y - 30, _band_lbl, f_lbl, ICE)
 
-        # CPG -> SNN bar
-        cpg = stats.get('cpg_weight', 0.9); snn = 1 - cpg
+        # Stroke of the innate gait. The rest of the bar is no share of the network (#462).
+        cpg = stats.get('cpg_weight', 0.9)
         d.text((90, BAR_Y), f'{int(cpg*100)}%', fill=ORANGE, font=f_big)
-        d.text((205, BAR_Y + 6), 'CPG', fill=ICE, font=f_lbl)
-        d.text((OUT_W - 235, BAR_Y), f'{int(snn*100)}%', fill=CYAN, font=f_big)
-        d.text((OUT_W - 120, BAR_Y + 6), 'SNN', fill=ICE, font=f_lbl)
+        d.text((205, BAR_Y + 6), 'innate gait, of full stroke', fill=ICE, font=f_lbl)
         bar_w = OUT_W - 180; cbar = int(bar_w * cpg); by = BAR_Y + 50
         d.rectangle([90, by, 90 + cbar, by + 14], fill=ORANGE)
-        d.rectangle([90 + cbar, by, 90 + bar_w, by + 14], fill=CYAN)
-        _ctext(d, cx, by + 24, 'the brain takes over', f_lbl, GREY)
+        d.rectangle([90 + cbar, by, 90 + bar_w, by + 14], outline=GREY)
 
         _ctext(d, cx, 18, 'MH-FLOCKE', f_small, GREY)
         _ctext(d, cx, OUT_H - 36, 'no external reward · open source · mhflocke.com', f_small, GREY)

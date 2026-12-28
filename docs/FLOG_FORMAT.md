@@ -1,9 +1,11 @@
 # FLOG Binary Format — Structure Documentation
 
-**MH-FLOCKE Level 15 v0.8.4.1**
-**Document Version:** 1.6 — December 28, 2026
+**MH-FLOCKE Level 15 v0.8.4.2**
+**Document Version:** 1.7 — December 28, 2026
 
 Changelog:
+- 1.7 (December 2026, v0.8.4.2): `actor_competence`, `cpg_weight` and `snn_mix` described as what they
+  measure. None of them is a share of the network or evidence of learning.
 - 1.6 (December 2026, v0.8.4.1): `dream_error` added, `c_level` described as what it is: a checklist.
 - 1.5 (December 2026, v0.8.4): FRAME_TRAINING gains the state of every Purkinje and DCN cell
   (`cb_*`), the number of incoming synapses per population, checksums of the weights and two
@@ -186,9 +188,9 @@ Recorded every 1000 steps. Contains all brain/body metrics.
 | spike_count        | int    | SNN spike count this interval              |
 | spike_raster       | [int]  | Per-neuron binary spikes (v0.8.1, LOG_VERSION 2). Length = total neuron count; population order input→granule→golgi→purkinje→dcn→motor_hidden→output. Absent in older logs (overlay shows `—`) |
 | phase              | string | Dev phase (e.g. "level15")                 |
-| actor_competence   | float  | Actor competence (0-1, drives CPG blend)   |
-| cpg_weight         | float  | CPG weight (1.0 = pure CPG, 0.4 = SNN mix)|
-| snn_mix            | float  | SNN contribution ratio                     |
+| actor_competence   | float  | Stability gate (0-1): time upright, no evidence of learning |
+| cpg_weight         | float  | Stroke of the innate gait (1.0 = full). The rest is no share of the SNN |
+| snn_mix            | float  | Upper bound of the cerebellar correction, ramped up at the start; no measured share |
 
 **Neuromodulation:**
 
