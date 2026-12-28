@@ -154,7 +154,8 @@ def child(case, args):
     frames, write_stats = [], TrainingRecorder.record_training_stats
 
     def record(self, data):
-        frames.append([data['weights_frozen'], data['snn_weights_crc'], data['cb_weights_crc']])
+        frames.append([data['weights_frozen'], data['snn_weights_crc'], data['cb_weights_crc'],
+                       data['snn_weights_frozen'], data['cb_weights_frozen']])
         return write_stats(self, data)
     TrainingRecorder.record_training_stats = record
 
@@ -204,7 +205,7 @@ def test_run_frozen():
     for extra in ([], ['--snn-io', 'hardware', '--no-competence-gate'], ['--cb-course', '--steering-mode', 'gait_blend']):
         code, out, frames = run('plain', ARGS + ['--freeze-weights'] + extra)
         assert code == 0, out[-400:]
-        assert len(frames) > 5 and all(f == frames[0] and f[0] == 1 for f in frames), frames
+        assert len(frames) > 5 and all(f == frames[0] and f[0] == f[3] == f[4] == 1 for f in frames), frames
         assert 'FROZEN, verified' in out
 
 
@@ -213,6 +214,7 @@ def test_run_holds_one_part():
     for part, held, moving in (('snn', 1, 2), ('cerebellum', 2, 1)):
         code, out, frames = run('plain', ARGS + ['--freeze-weights', part])
         assert code == 0, out[-400:]
+        assert all(f[0] == 0 and f[3:] == [int(part == 'snn'), int(part == 'cerebellum')] for f in frames), frames[:3]
         assert len({f[held] for f in frames}) == 1 and len({f[moving] for f in frames}) > 5, (part, frames[:3])
         assert f'{part} FROZEN, verified, the rest learning' in out
 

@@ -164,8 +164,9 @@ def main(argv):
             da = a['dense'][2][k] - b['dense'][2][k]
             rel = da / b['dense'][2][k] * 100 if b['dense'][2][k] else float('nan')
             print(f"  {k:12s} {da:+9.4f}   ({rel:+6.1f} %)")
-    print('\nReading: the cerebellum helps if, with it, the body is calmer (lower roll/pitch')
-    print('rate RMS, less tilt) than without, and if cf_magnitude falls from early to late.')
+    print('\nReading: whether the cerebellum helps takes two runs that differ in nothing else,')
+    print('one with and one without it, and several seeds. Calmer means lower roll/pitch rate')
+    print('RMS and less tilt. One run alone, or a falling cf_magnitude, does not show it.')
     print('Weights (PF->PkC) are not a benefit measure.')
     return 0
 

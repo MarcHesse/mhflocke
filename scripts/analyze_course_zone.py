@@ -66,10 +66,10 @@ def read(path):
             if ftype != FRAME_CREATURE:
                 continue
             d = msgpack.unpackb(payload, raw=False, strict_map_key=False)
-            if not isinstance(d, dict) or "cb_course_steer" not in d:
+            if not isinstance(d, dict) or not {"cb_course_steer", "cb_course_err"} <= d.keys():
                 continue
             st.append(int(d.get("step", len(st))))
-            err.append(float(d.get("cb_course_err", 0.0)))
+            err.append(float(d["cb_course_err"]))
             steer.append(float(d["cb_course_steer"]))
             yaw.append(float(d.get("yaw", float("nan"))))
     return np.array(st), np.array(err), np.array(steer), np.array(yaw)
@@ -85,7 +85,7 @@ def main():
 
     st, err, steer, yaw = read(args.flog)
     if len(st) == 0:
-        sys.exit("no cb_course_steer in this log (course zone off?)")
+        sys.exit("no cb_course_steer and cb_course_err in this log (course zone off?)")
     cd = load_course_drift()
     cst, cxy, dt, _ = cd.parse(args.flog)
 

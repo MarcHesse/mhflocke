@@ -1,9 +1,13 @@
 # FLOG Binary Format — Structure Documentation
 
-**MH-FLOCKE Level 15 v0.8.4.3**
-**Document Version:** 1.8 — December 28, 2026
+**MH-FLOCKE Level 15 v0.8.4.4**
+**Document Version:** 1.9 — December 28, 2026
 
 Changelog:
+- 1.9 (December 2026, v0.8.4.4): `snn_weights_frozen` and `cb_weights_frozen` added; `weights_frozen` is
+  1 only if both parts are held (before, it reported the SNN alone). `snn_pe_threshold` added. The
+  learning signal and the thresholds are written in every record; before, they were absent in about
+  5 % of the records of a dense log, those right after the window of the firing rates was reset.
 - 1.8 (December 2026, v0.8.4.3): `snn_pe_in`, `snn_reward_in`, `snn_combined` and `snn_modulator` are
   those of the waking network. Before, with the default `--log-every 1000`, every record fell on a step
   of the periodic dream and held the values of the dream. `version` in the header is the package
@@ -221,9 +225,9 @@ saturated, or whose thresholds have drifted.
 Rates are measured over `snn_rate_window`, the steps accumulated since the last
 homeostatic interval. That window is **reset after every homeostatic update**,
 so right after a reset the rates are noise — which is why the window length is
-logged alongside them. If the window is empty, only `snn_rate_mean`,
-`snn_rate_med`, `snn_silent_frac`, `snn_sat_frac`, `snn_thr_med` and
-`snn_rate_window` are written; the rest are absent and render as `—`.
+logged alongside them. If the window is empty there is no rate, and `snn_rate_mean`,
+`snn_rate_med`, `snn_silent_frac` and `snn_sat_frac` are absent. All other fields are
+written in every record.
 
 | Key                 | Type   | Description                                       |
 |---------------------|--------|---------------------------------------------------|
@@ -254,6 +258,7 @@ logged alongside them. If the window is empty, only `snn_rate_mean`,
 | snn_reward_in       | float  | `reward_signal` argument of the last `apply_rstdp` |
 | snn_pe_in           | float  | `prediction_error` argument of the last `apply_rstdp`. NOT necessarily the same quantity as the `pred_error` field above, which comes from the forward model |
 | snn_pe_blend        | float  | Blend weight w. Above the PE threshold the signal is `(1-w)·R + w·(-PE)` |
+| snn_pe_threshold    | float  | At or below this `abs(PE)` the signal is `R` alone |
 | snn_pe_branch_hits  | int    | Cumulative count of steps that took the PE branch. Compare against `snn_rstdp_calls`: if the ratio is near 1, the reward term carries only `1-w` of the learning |
 | snn_combined        | float  | Resulting combined signal before the baseline      |
 | snn_reward_ema      | float  | Running expectation E[R]. Only updated while `--reward-baseline` is on |
@@ -413,7 +418,9 @@ One entry per Purkinje or DCN cell, copied from the cells, nothing recomputed.
 | Key                 | Type   | Description                                             |
 |---------------------|--------|---------------------------------------------------------|
 | pop_synapses_in     | dict   | Incoming SNN synapses per population of the raster      |
-| weights_frozen      | int    | 1 while `--freeze-weights` holds the connections        |
+| snn_weights_frozen  | int    | 1 while `--freeze-weights` holds the SNN                |
+| cb_weights_frozen   | int    | 1 while it holds the cerebellum; absent without one     |
+| weights_frozen      | int    | 1 only if everything that learns is held                |
 | snn_weights_crc     | int    | CRC32 over the synapses and weights of the SNN          |
 | cb_weights_crc      | int    | CRC32 over everything the cerebellum learns             |
 | flog_raster_errors  | int    | Failed raster records, present only after a failure     |

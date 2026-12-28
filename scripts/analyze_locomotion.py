@@ -1,8 +1,7 @@
 """
 Does the Bittle move at all -- and if so, where to?
 
-Starting point: 0.547 m "max distance" over 10,000 steps with zero falls and an
-actor competence of 1.000. What that number measures is not obvious. This
+A "max distance" alone does not say how the robot got there. This
 analysis computes both path length and straight-line displacement from the
 logged positions, which separates four cases:
 
@@ -10,6 +9,10 @@ logged positions, which separates four cases:
   long path   + short displacement  -> walking in circles / pendling
   long path   + long displacement   -> walking straight, just slowly
   path ~ displacement               -> directed movement
+
+Positions are read every SPACING steps, about one gait cycle: closer frames count
+the sway of the body as path, wider ones cut corners. So the result does not depend
+on --log-every, as long as the log holds body frames (it does by default).
 
 Also reported: speed over time (is it getting faster?), heading consistency,
 and whether the movement comes in bursts or is even.
@@ -27,11 +30,13 @@ except ImportError:
     sys.exit("msgpack not installed")
 
 FRAME_TRAINING = 0x02
+FRAME_CREATURE = 0x04
+SPACING = 480           # steps between two positions, about one gait cycle
 BUCKETS = 10
 SIM_DT = 0.002          # bittle.xml timestep; only used for the time figure
 
 
-def parse(path):
+def parse(path, wanted=FRAME_TRAINING):
     rows = []
     with open(path, 'rb') as f:
         if f.read(4) != b'FLOG':
@@ -45,7 +50,7 @@ def parse(path):
                 break
             _ts, ftype, plen = struct.unpack('<dBI', h)
             payload = f.read(plen)
-            if len(payload) < plen or ftype != FRAME_TRAINING:
+            if len(payload) < plen or ftype != wanted:
                 continue
             try:
                 d = msgpack.unpackb(payload, raw=False, strict_map_key=False)
@@ -58,7 +63,17 @@ def parse(path):
 
 def report(path):
     print(f"\n=== {path} ===")
-    rows = [r for r in parse(path) if 'pos_x' in r and 'pos_y' in r]
+    rows = [dict(r, pos_x=r['x'], pos_y=r['y']) for r in parse(path, FRAME_CREATURE)
+            if 'x' in r and 'y' in r and 'step' in r]
+    source = 'body frames'
+    if len(rows) < 2:
+        rows = [r for r in parse(path) if 'pos_x' in r and 'pos_y' in r]
+        source = 'training frames'
+    kept = []
+    for r in rows:
+        if not kept or int(r.get('step', 0)) - int(kept[-1].get('step', 0)) >= SPACING:
+            kept.append(r)
+    rows = kept
     if len(rows) < 2:
         print("  no position data in the FLOG")
         return
@@ -74,7 +89,9 @@ def report(path):
     span = steps[-1] - steps[0]
     sim_s = span * SIM_DT
 
-    print(f"  frames / steps        : {len(rows)} / {steps[0]}..{steps[-1]}")
+    print(f"  positions / steps     : {len(rows)} / {steps[0]}..{steps[-1]}  ({source})")
+    if any(b - a > 1.5 * SPACING for a, b in zip(steps, steps[1:])):
+        print(f"  NOTE: gaps above {SPACING} steps. Path length is a lower bound here.")
     print(f"  path length           : {path_len:.3f} m")
     print(f"  displacement start->end: {disp:.3f} m")
     print(f"  max distance from start: {max_disp:.3f} m")
@@ -95,16 +112,12 @@ def report(path):
 
     print("\n  Reading:")
     if path_len < 0.05:
-        print("    >> STANDING. Practically no change of place. That is not a")
-        print("       learning problem but a locomotion problem, and it makes any")
-        print("       question about curves or exploration moot.")
+        print("    >> STANDING. Practically no change of place.")
     elif disp / path_len < 0.3:
         print("    >> WALKING, BUT NOT AWAY. Long path, little displacement: circles")
-        print("       or pendling. For exploration that means it sees almost nothing")
-        print("       new, however good the curiosity drive is.")
+        print("       or pendling.")
     else:
-        print("    >> DIRECTED MOVEMENT. Distance is then a question of speed, not")
-        print("       of heading.")
+        print("    >> DIRECTED MOVEMENT. The distance follows from the speed.")
 
 
 def main():

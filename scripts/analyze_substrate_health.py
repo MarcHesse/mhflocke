@@ -1,22 +1,14 @@
 """
 Substrate health over the course of a run.
 
-Shows what no run made visible before: how many neurons fire at all, how the
-rate compares to the homeostatic target, and where the thresholds move.
+Shows how many neurons fire at all, how the rate compares to the homeostatic target,
+where the thresholds move, and whether the homeostasis had any part in it.
 
-The finding that made this necessary: the threshold homeostasis is asymmetric.
-With `rate_error = actual - target` and a target of 0.05, the error reaches
-+0.95 upward but only -0.05 downward, because a firing rate cannot go negative.
-A ratio of 19:1. The controller corrects overactivity quickly and underactivity
-barely, so its fixed point sits BELOW the target. Measured on two saved
-networks: thresholds at 1.52 while rates were ten times under target, with
-30-74 % of neurons silent in the measurement window.
+For Izhikevich neurons `_homeostatic_update` sets its own adjustment to zero, and on the
+Bittle every population is Izhikevich. The field snn_adapt_max shows what was really
+applied, so the cross-check below does not have to be guessed.
 
-What to expect from a fresh run if that reading is right:
-  the rate starts ABOVE the target, the threshold rises, the rate drops below
-  the target and stays there while the threshold stays up.
-Seeing that sequence would show the ratchet in the run itself, rather than
-inferring it from an end state.
+A field the log does not hold is shown as a dash.
 
 Usage:
     py -3.11 scripts/analyze_substrate_health.py <flog> [<flog2> ...]
@@ -64,8 +56,11 @@ def parse(path):
     return rows
 
 
-def mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
+def shown(frames, key, form, scale=1.0):
+    """Mean of a field over the frames that hold it, or a dash."""
+    width = int(form.split('.')[0])
+    xs = [float(f[key]) for f in frames if key in f]
+    return f"{scale * sum(xs) / len(xs):>{form}f}" if xs else f"{chr(0x2014):>{width}}"
 
 
 def report(path):
@@ -123,25 +118,23 @@ def report(path):
         if not chunk:
             continue
         print(f"  {int(chunk[-1].get('step', 0)):>10}"
-              f" {mean([float(r.get('snn_rate_mean', 0)) for r in chunk]):>9.4f}"
-              f" {100*mean([float(r.get('snn_silent_frac', 0)) for r in chunk]):>8.1f}"
-              f" {mean([float(r.get('snn_thr_p10', 0)) for r in chunk]):>8.3f}"
-              f" {mean([float(r.get('snn_thr_p90', 0)) for r in chunk]):>8.3f}"
-              f" {mean([float(r.get('snn_homeo_n', 0)) for r in chunk]):>6.0f}"
-              f" {mean([float(r.get('snn_err_mean', 0)) for r in chunk]):>9.4f}"
-              f" {mean([float(r.get('snn_adapt_mean', 0)) for r in chunk]):>10.6f}"
-              f" {mean([float(r.get('snn_adapt_max', 0)) for r in chunk]):>10.6f}")
+              + ''.join(' ' + shown(chunk, *c) for c in (
+                  ('snn_rate_mean', '9.4'), ('snn_silent_frac', '8.1', 100), ('snn_thr_p10', '8.3'),
+                  ('snn_thr_p90', '8.3'), ('snn_homeo_n', '6.0'), ('snn_err_mean', '9.4'),
+                  ('snn_adapt_mean', '10.6'), ('snn_adapt_max', '10.6'))))
 
     # The decisive check: does the observed threshold change match what the
     # homeostatic controller reports it applied? If the controller applied
     # nothing and the thresholds moved anyway, something else writes to them.
-    n0 = float(usable[0].get('snn_homeo_n', 0))
-    n1 = float(usable[-1].get('snn_homeo_n', 0))
-    p90_0 = float(usable[0].get('snn_thr_p90', 0))
-    p90_1 = float(usable[-1].get('snn_thr_p90', 0))
-    adapt_max = max(abs(float(r.get('snn_adapt_max', 0))) for r in usable)
+    full = [r for r in usable if 'snn_homeo_n' in r and 'snn_thr_p90' in r]
+    n0, n1, p90_0, p90_1 = [float(f[k]) for k in ('snn_homeo_n', 'snn_thr_p90')
+                            for f in (full[0], full[-1])] if full else (0, 0, 0, 0)
+    logged = [abs(float(r['snn_adapt_max'])) for r in usable if 'snn_adapt_max' in r]
+    adapt_max = max(logged) if logged else None
     dn = n1 - n0
-    if dn > 0:
+    if adapt_max is None or not full:
+        print("\n  CROSS-CHECK: not possible, the log lacks snn_adapt_max, snn_homeo_n or snn_thr_p90.")
+    elif dn > 0:
         print(f"\n  CROSS-CHECK:")
         print(f"    homeostatic updates in the run: {dn:.0f}")
         print(f"    largest adjustment it applied : {adapt_max:.6f}")
@@ -157,6 +150,9 @@ def report(path):
             print("       Note that _homeostatic_update zeroes the adjustment for")
             print("       Izhikevich neurons, and on the Bittle every population is")
             print("       Izhikevich -- so the rate homeostasis is inert by construction.")
+        elif adapt_max < 1e-9:
+            print("    >> The homeostasis applied NOTHING (adapt = 0 throughout), and the")
+            print("       thresholds stayed where they were. It does not regulate this run.")
         elif abs((p90_1 - p90_0) / dn) > 0.0095:
             print("    >> The threshold moves FASTER than the rule allows. Either")
             print("       something else writes to it, or the interval is shorter than")
@@ -167,24 +163,30 @@ def report(path):
 
     first, last = usable[0], usable[-1]
     r0, r1 = float(first['snn_rate_med']), float(last['snn_rate_med'])
-    t0, t1 = float(first.get('snn_thr_med', 0)), float(last.get('snn_thr_med', 0))
-    s1 = 100 * float(last.get('snn_silent_frac', 0))
 
     print("\n  Reading:")
     print(f"    rate  {r0:.4f} -> {r1:.4f}   (target {TARGET})")
-    print(f"    threshold median {t0:.3f} -> {t1:.3f}")
-    print(f"    silent at the end: {s1:.1f} %")
+    print(f"    threshold median {shown([first], 'snn_thr_med', '0.3')} -> {shown([last], 'snn_thr_med', '0.3')}")
+    print(f"    silent at the end: {shown([last], 'snn_silent_frac', '0.1', 100)} %")
     uq = float(last.get('snn_thr_uniq', 0))
     if uq and uq < 20:
         print(f"    NOTE: only {uq:.0f} distinct threshold values. With so few clusters")
         print("    the median jumps between them and is NOT a usable trend measure --")
         print("    read p10/p90, not p50.")
     if r1 < TARGET * 0.5:
-        print("    >> The network runs persistently below its set point. R-STDP needs")
-        print("       coincidence and coincidence needs spikes. Whether homeostasis is")
-        print("       the cause is decided by the p10/p90 trend, not by p50.")
+        print("    >> The network ends below half its target rate.")
+        if adapt_max is not None and adapt_max < 1e-9:
+            print("       The homeostasis does not correct this: it applied nothing.")
+        else:
+            print("       Whether homeostasis is the cause is decided by the p10/p90")
+            print("       trend, not by p50.")
     elif abs(r1 - TARGET) < TARGET * 0.5:
-        print("    >> Rate close to target. Homeostasis regulates cleanly in this run.")
+        if adapt_max is None:
+            print("    >> Rate close to target. The log does not say whether homeostasis did it.")
+        elif adapt_max < 1e-9:
+            print("    >> Rate close to target, but not by homeostasis: it applied nothing.")
+        else:
+            print("    >> Rate close to target, and homeostasis applied adjustments.")
     else:
         print("    >> No clear picture.")
 

@@ -16,7 +16,7 @@ v0.5.0: Per-population Izhikevich (a,b,c,d) parameters + recovery variable u.
          Issue #106: Performance optimizations (torch.no_grad, pre-alloc).
 """
 
-__version__ = "0.5.10"    # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.11"    # module version (MAJOR.MINOR; MAJOR = contract change)
 #   0.5.6 (23.12.2026): freeze_weights() / weights_checksum() / verify_frozen_weights()
 #   for control runs without learning (Logbook #376). Not frozen = unchanged.
 #   0.5.5 (17.10.2026): SNNConfig.rstdp_w_max (default 1.0 = unchanged): bound
@@ -1070,12 +1070,13 @@ class SNNController:
         that reason -- at a small window the rates are noise.
         """
         w = self._homeostatic_step_count
-        if w <= 0:
-            return {'snn_rate_mean': 0.0, 'snn_rate_med': 0.0, 'snn_silent_frac': 0.0,
-                    'snn_sat_frac': 0.0, 'snn_thr_med': float(self._thresholds.median()),
-                    'snn_rate_window': 0}
-        rates = self._spike_count_window / float(w)
-        n = rates.numel()
+        rates = {}
+        if w > 0:             # right after a reset there is no rate to report, so none is written
+            rate = self._spike_count_window / float(w)
+            n = rate.numel()
+            rates = {'snn_rate_mean': float(rate.mean()), 'snn_rate_med': float(rate.median()),
+                     'snn_silent_frac': float((rate <= 0).sum()) / n,
+                     'snn_sat_frac': float((rate > 0.9).sum()) / n}
         # Quantiles instead of the median alone: the thresholds form a few discrete clusters
         # (measured 25.07.: 4 values on 535 neurons). A median over such a
         # distribution JUMPS as soon as a cluster passes the 50 % mark -- it
@@ -1085,10 +1086,7 @@ class SNNController:
         q = torch.quantile(thr.float(),
                            torch.tensor([0.1, 0.5, 0.9], device=thr.device))
         return {
-            'snn_rate_mean': float(rates.mean()),
-            'snn_rate_med': float(rates.median()),
-            'snn_silent_frac': float((rates <= 0).sum()) / n,
-            'snn_sat_frac': float((rates > 0.9).sum()) / n,
+            **rates,
             'snn_thr_med': float(q[1]),
             'snn_thr_p10': float(q[0]),
             'snn_thr_p90': float(q[2]),
@@ -1111,6 +1109,7 @@ class SNNController:
             'snn_reward_in': float(getattr(self, '_last_reward_in', 0.0)),
             'snn_combined': float(getattr(self, '_last_combined', 0.0)),
             'snn_pe_blend': float(getattr(self.config, 'pe_blend', 0.9)),
+            'snn_pe_threshold': float(self.config.pe_threshold),
         }
 
     def get_state(self) -> Dict:

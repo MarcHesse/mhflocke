@@ -55,7 +55,9 @@ Usage:
 Author: MH-FLOCKE Level 15 v0.4.3
 """
 
-__version__ = "0.8.26"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+__version__ = "0.8.27"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+#   0.8.27 (28.12.2026, PATCH: recording only): FLOG fields snn_weights_frozen and cb_weights_frozen.
+#   weights_frozen is 1 only if both are (#466).
 #   0.8.26 (28.12.2026, PATCH): --same-start holds with --synaptic-scaling too (#464); log and checkpoint carry the package version instead
 #   of a fixed v0.8.1, FLOG field best_upright_streak (#463).
 #   0.8.25 (28.12.2026, PATCH: new switches, default off = bit-identical): --freeze-weights snn or
@@ -5736,10 +5738,7 @@ def main():
                 # spikes. snn_rate_window is logged, too: the counting window is reset after
                 # every homeostasis interval, and with a short window the rates are
                 # noise and must not be evaluated.
-                try:
-                    flog_data.update(creature.snn.get_health())
-                except AttributeError:
-                    pass   # aeltere SNN-Version ohne get_health()
+                flog_data.update(creature.snn.get_health())
                 flog_data['reward_blend'] = _blend
                 flog_data['coord_conc'] = _coord_concentration
                 flog_data['plock_amp'] = float(_plock_amp)          # phase-locked thrust (#299)
@@ -5958,7 +5957,11 @@ def main():
                     mogli_stats = spinal_cpg.get_stats()
                     for mk, mv in mogli_stats.items():
                         flog_data[f'mogli_{mk}'] = float(mv)
-                flog_data['weights_frozen'] = int(creature.snn._weights_frozen)
+                flog_data['snn_weights_frozen'] = int(creature.snn._weights_frozen)
+                if cb:
+                    flog_data['cb_weights_frozen'] = int(cb._weights_frozen)
+                # 1 only if nothing learns any more. Up to v0.8.4.3 this was the SNN alone.
+                flog_data['weights_frozen'] = int(creature.snn._weights_frozen and (not cb or cb._weights_frozen))
                 flog_data['snn_weights_crc'] = creature.snn.weights_checksum()
                 flog_data['cb_weights_crc'] = cb.weights_checksum() if cb else 0
                 if getattr(main, '_flog_creature_errors', 0):

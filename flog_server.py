@@ -295,18 +295,26 @@ def _clean_stats(stats):
     return out
 
 
+def _num(frame, digits, *keys):
+    """The first of these fields the frame holds, rounded, or None. Never 0 for a missing value."""
+    for k in keys:
+        if frame.get(k) is not None:
+            return round(frame[k], digits)
+    return None
+
+
 def _clean_evo(evo):
     """Clean evolution frames for JSON."""
     out = []
     for e in evo:
         out.append({
             'timestamp': round(e.get('timestamp', 0), 2),
-            'gen': e.get('gen', e.get('generation', 0)),
-            'best_fitness': round(e.get('best_fitness', e.get('best', 0)) or 0, 4),
-            'avg_fitness': round(e.get('avg_fitness', e.get('avg', 0)) or 0, 4),
-            'best_distance': round(e.get('best_distance', e.get('dist', 0)) or 0, 3),
-            'upright': round(e.get('upright', e.get('up', 0)) or 0, 3),
-            'stood': e.get('stood', False),
+            'gen': _num(e, 0, 'gen', 'generation'),
+            'best_fitness': _num(e, 4, 'best_fitness', 'best'),
+            'avg_fitness': _num(e, 4, 'avg_fitness', 'avg'),
+            'best_distance': _num(e, 3, 'best_distance', 'dist'),
+            'upright': _num(e, 3, 'upright', 'up'),
+            'stood': e.get('stood'),
         })
     return out
 
@@ -329,8 +337,8 @@ def _physics_summary(replay):
     if not frames:
         return {'count': 0}
 
-    speeds = [f.get('speed', 0) or 0 for f in frames]
-    headings = [f.get('heading', 0) or 0 for f in frames]
+    speeds = [f['speed'] for f in frames if f.get('speed') is not None]
+    headings = [f['heading'] for f in frames if f.get('heading') is not None]
 
     # Sample every 50th frame for position trajectory
     trajectory = []
@@ -347,8 +355,8 @@ def _physics_summary(replay):
 
     return {
         'count': len(frames),
-        'avg_speed': round(sum(speeds) / max(len(speeds), 1), 4),
-        'max_speed': round(max(speeds) if speeds else 0, 4),
+        'avg_speed': round(sum(speeds) / len(speeds), 4) if speeds else None,
+        'max_speed': round(max(speeds), 4) if speeds else None,
         'trajectory': trajectory,
     }
 

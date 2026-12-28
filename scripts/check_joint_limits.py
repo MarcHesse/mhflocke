@@ -102,6 +102,8 @@ def analyse(path, joints):
         if pos is None:
             continue
         q.append([pos[adr] for _, adr, _, _ in joints])
+    if not q:
+        sys.exit(f"{path}: NOT MEASURABLE, no joint positions in this log")
     q = np.array(q)
     res = {"frames": len(q), "joints": []}
     for i, (name, _, lo, hi) in enumerate(joints):

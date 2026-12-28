@@ -2,6 +2,66 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.4.4 — The analysis scripts checked against the code they describe (2026-12-28)
+
+A fourth outside review found an analysis script that credited the prediction error with a share of
+learning in steps where the network does not use it. The other scripts that judge a log were then
+checked for the same kind of mistake, and the candidate of this release went through three more reviews
+before it was published. Behaviour is unchanged: the 10k run is identical in its results
+and in the checksums of the weights.
+
+### Analysis scripts, repaired
+
+- **`analyze_reward_gradient.py`** applied the weights of the prediction-error branch to every step,
+  also where `abs(PE)` is at or below the threshold and the reward alone counts. It now follows
+  `apply_rstdp` step by step. The published shares stand: 37.5 % reward and 62.5 % prediction error
+  in 1,428 logged learning calls, because the branch is taken in 98.7 % of all calls.
+- The same script concluded from a constant reward that R-STDP cannot shape anything. The modulator is
+  what enters the weight change, and it varies through the prediction error too. The script now judges
+  the modulator, reports whether the weights changed, and says that the eligibility traces are not in
+  the log. A learning call that shows up in several log lines counts once. With fewer than 30 frames
+  there is no reading. The counters of the branch count from the start of the run, and a reward of 0
+  throughout counts as constant.
+- **`analyze_who_steers.py`** compared the correction with the gait before damping, although the damped
+  gait is what is applied. The share came out too small: 1.7 % instead of 3.7 % in the 10k run. A missing field
+  was filled in with 0, which could produce a share out of nothing; such logs are now reported as not
+  measurable. Without any asymmetry the share is not defined, and no longer 0.
+- **`analyze_substrate_health.py`** could say that the homeostasis regulates or "did apply
+  adjustments" in runs where it applied none. On the Bittle it never applies any. Missing fields are
+  shown as a dash.
+- **`analyze_locomotion.py`** gave a straightness that depended on the log interval: 1.000 or 0.813
+  for the same run. It now reads the position once per gait cycle from the body frames.
+- **`diagnose_homeostasis.py`** and **`analyze_cerebellum_benefit.py`** state what they measured. Verdicts
+  that the numbers do not carry are gone.
+- **`check_flog.py`** calls `actor_competence` what it is, time upright, and `cpg_weight` the stroke
+  of the gait.
+
+### Log and dashboards
+
+- `weights_frozen` reported the SNN alone. New fields `snn_weights_frozen` and `cb_weights_frozen`;
+  `weights_frozen` is 1 only if both are held. New field `snn_pe_threshold`.
+- The learning signal is written in every record. Before, it was missing in 71 of 1,428 records of a
+  dense log, those right after the window of the firing rates was reset. Such records held rates of 0
+  that nobody had measured; now the rates are absent there.
+- `flog_dashboard.html` and `bridge_live.html` show a missing number as a dash and leave a gap in the
+  curve, instead of 0. `flog_server.py` sends no 0 for a missing number.
+
+### README, Paper 1 table: the note in v0.8.4.3 was wrong
+
+It said that B adds the drives and the behaviour planner. The script that started the runs had both
+switched off in B. It also shows that A was not the gait alone: the raw output of the SNN went to the
+joints. The gait alone was never measured. The README says so now.
+
+### Known and not changed
+
+`flocke_editor.py`, the CSV export of `flog_replay.py` and the replay messages of `dashboard_views.py`
+still write 0 for a missing number. They belong to an older video path that the Bittle renderers do
+not use.
+
+`tests/test_real_values.py` covers the analysis scripts with logs whose right answer is known.
+
+Package version stamps: all eight markers now carry `0.8.4.4`.
+
 ## v0.8.4.3 — Every display and claim checked against its source (2026-12-28)
 
 After two outside reviews had found wrong displays, every number in the renderers and every claim in

@@ -13,12 +13,12 @@ pattern generator, embodied emotions, and reward-modulated spike-timing-dependen
 SNN + cerebellum are designed to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.4.3).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.4.4).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
 
-> **Status in v0.8.4.3.** In the default configuration the learning path does not yet do what the
+> **Status in v0.8.4.4.** In the default configuration the learning path does not yet do what the
 > architecture describes: in simulation the decoded R-STDP output does not reach the joints, the
 > R-STDP timing rule has an inverted sign, several modules compute values that nobody reads, and
 > on the Bittle the cerebellum did not make the torso calmer. Each defect has an opt-in repair;
@@ -228,11 +228,15 @@ itself: going from A to B adds about **11 % distance**, together with a smaller 
 phrases "from scratch", "no reward shaping", and "no end-to-end RL" do **not** apply to these
 numbers.
 
-**Note of December 2026.** The step from A to B adds several things at once: the SNN with R-STDP, the
-cerebellum, the drives and the behaviour planner. In the code of the tag `v0.4.1-paper1` the decoded
-output of the layer that R-STDP trains is passed to `compute_corrections()` and not used there, so
-with the cerebellum on it had no direct effect on the joints. The 11 % can therefore not be credited
-to that output, and the table does not show which of the added parts made the difference.
+**Note of December 2026, corrected in v0.8.4.4.** The labels of the table do not describe what ran.
+The script behind it started A with `--no-cerebellum --no-drives` and B with `--no-drives`. Drives and
+behaviour planner were therefore off in B, although the paper and this note in v0.8.4.3 say otherwise.
+A was not the gait alone either: without a cerebellum, `apply_motor_output()` at the tag
+`v0.4.1-paper1` sends the decoded spikes of the SNN straight to the joints, weighted with up to 60 %.
+In B the cerebellum takes that place, and the decoded spikes are not used. So the table compares raw
+SNN output with cerebellar output on top of the same gait. The gait alone was not measured, and
+the 11 % and the smaller variance of B do not show that the cerebellum improves the gait. That
+comparison still has to be measured.
 
 A separate **intrinsic-reward line** (`train_baby.py --reward-blend 0`) learns from body signals
 alone — vestibular comfort, curiosity, proprioceptive prediction error — with no external
@@ -241,12 +245,12 @@ benchmark numbers above.
 
 ## Ablation Design
 
-Three configurations, each adding a group of parts to the one before. They compare groups, not
-single parts:
+Three configurations, as the ablation script started them (see the note above):
 
-- **A (CPG only)** — spinal reflexes + vestibular. The minimal baseline.
-- **B (SNN + Cerebellum)** — adds R-STDP learning, cerebellar forward model, drives, behaviour planner.
-- **C (Full system)** — all 15 cognitive steps including GWT, metacognition, dream mode, synaptogenesis.
+- **A (called "CPG only")** — gait and reflexes, with the raw SNN output on the joints. No cerebellum,
+  no drives.
+- **B (SNN + Cerebellum)** — the cerebellar correction takes the place of the raw SNN output. No drives.
+- **C (Full system)** — adds drives, behaviour planner and sensory environment; the paper lists all 15 cognitive steps including GWT, metacognition, dream mode, synaptogenesis.
 
 ## FLOG Dashboard
 
@@ -283,9 +287,9 @@ python scripts/analyze_locomotion.py creatures/bittle/<run>/training_log.bin
 ```
 
 On the default settings the learning signal is dominated by the prediction-error branch: it is
-taken in more than 98 % of steps. There the reward is weighted with `1 - pe_blend` = 0.1; it makes up
+taken in more than 98 % of the learning calls. There the reward is weighted with `1 - pe_blend` = 0.1; it makes up
 about 38 % of the magnitude of the signal, and without a baseline the modulator has the same sign in
-83 % of steps (10,000 steps, seed 42, v0.8.4.3, Linux, every 7th step logged). Four flags on
+83 % of the 1,428 logged learning calls (10,000 steps, seed 42, v0.8.4.4, Linux, every 7th step logged). Four flags on
 `train_baby.py` change this — `--reward-baseline`, `--pe-blend`, `--eligibility-decay`,
 `--eligibility-consume` — and all of them default to the previous behaviour. The field list is
 in `docs/FLOG_FORMAT.md`.

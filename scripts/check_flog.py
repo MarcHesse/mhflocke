@@ -370,9 +370,9 @@ def run_summary(rep, meta, train, creature_frames, strict):
     if dist is not None:
         parts.append(f"dist={float(dist):.3f}m")
     if comp is not None:
-        parts.append(f"competence={float(comp):.3f}")
+        parts.append(f"time_upright={float(comp):.3f}")
     if cpg is not None:
-        parts.append(f"cpg={float(cpg):.0%}")
+        parts.append(f"gait_stroke={float(cpg):.0%}")
     if beh:
         parts.append(f"behavior={beh}")
     rep.add(PASS, "run_summary", "  ".join(parts) if parts else "(no summary fields)")

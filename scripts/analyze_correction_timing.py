@@ -170,8 +170,11 @@ def report(path, key, period, skip):
         bar = '#' * int(round(40 * p / top))
         print(f"    phase {b:3d}  {p:.5f}  {bar}")
     peak = bins[int(np.argmax(prof))]
-    ratio = prof.max() / max(1e-12, np.median(prof))
-    print(f"  peak at phase {peak}, peak / median = {ratio:.2f}")
+    mid = np.median(prof)
+    if prof.max() <= 0:
+        print("  no peak: the correction is 0 throughout")
+    else:
+        print(f"  peak at phase {peak}, peak / median = " + (f"{prof.max() / mid:.2f}" if mid > 0 else "not defined"))
     # step-to-step change: kicks show as large jumps
     if interval == 1:
         dv = np.abs(np.diff(v, axis=0)).mean(axis=1)

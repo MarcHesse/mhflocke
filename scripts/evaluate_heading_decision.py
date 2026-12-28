@@ -86,8 +86,9 @@ def calibrate(path):
         print(f"  |{name}|  n {len(a)}  median {np.median(a):.4f}  p95 {np.percentile(a, 95):.4f}  "
               f"max {a.max():.4f}  mean(signed) {np.mean(v):+.4f}")
     if hr and ir:
-        ratio = np.median(np.abs(hr)) / max(np.median(np.abs(ir)), 1e-9)
-        print(f"  median ratio heading/intrinsic: {ratio:.3f}")
+        base = np.median(np.abs(ir))
+        print("  median ratio heading/intrinsic: "
+              + (f"{np.median(np.abs(hr)) / base:.3f}" if base > 0 else "not defined, the intrinsic median is 0"))
         print("  Choose K so that this ratio is about 1 (K scales heading_reward linearly).")
 
 

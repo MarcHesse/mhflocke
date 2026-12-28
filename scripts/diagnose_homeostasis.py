@@ -1,27 +1,16 @@
 """
-Is the threshold homeostasis already exhausted?
+Where do the thresholds, weights and firing rates of a saved network stand?
 
-Background: snn_controller applies firing-rate homeostasis to the THRESHOLDS
-only (`_homeostatic_update`, clamped to 0.3-3.0). There is no counterforce on
-the WEIGHTS -- no synaptic scaling, no normalisation, and weight bounds only at
-initialisation.
+Reads snn_state.pt and reports how many thresholds sit at the clamps of
+`_homeostatic_update` (0.3 and 3.0), how the weights are distributed, and the firing
+rates of the counting window that was open when the file was saved.
 
-Hypothesis: the only effective protection against runaway potentiation is the
-very short eligibility trace (`_trace_decay` 0.95, times 0.3 after every
-`apply_rstdp`). If that holds, the brake on runaway activity is a side effect
-rather than a design, and the trace must NOT be lengthened before synaptic
-scaling exists.
-
-A testable prediction that needs no training run:
-  if the weights grow unchecked, the threshold homeostasis has to push back
-  until it runs into the upper clamp at 3.0. If a sizeable share of the
-  thresholds sits there, the homeostasis is exhausted.
+It describes one moment. It does not show what moved the thresholds there. For
+Izhikevich neurons, which is every population on the Bittle, the homeostasis applies
+nothing; analyze_substrate_health.py reads that from the log.
 
 Usage:
     py -3.11 scripts/diagnose_homeostasis.py <snn_state.pt> [<another.pt> ...]
-
-Worth running across several runs of different length -- then it also shows
-whether that share GROWS with runtime, which would be the actual evidence.
 """
 import sys
 import os
@@ -79,7 +68,7 @@ def report(path):
 
     print(f"  neurons               : {n}")
     print(f"  threshold min/med/max : {th.min():.3f} / {th.median():.3f} / {th.max():.3f}")
-    print(f"  at the UPPER clamp    : {at_hi} ({100.0*at_hi/n:.1f} %)   <- homeostasis exhausted")
+    print(f"  at the UPPER clamp    : {at_hi} ({100.0*at_hi/n:.1f} %)")
     print(f"  at the LOWER clamp    : {at_lo} ({100.0*at_lo/n:.1f} %)")
 
     w = find(state, 'weight_values', '_weight_values', '_weights', 'weights', 'w')
@@ -103,10 +92,7 @@ def report(path):
         print("  |w| histogram         : " +
               " ".join(f"{lo:.2f}-{hi:.2f}:{c}" for lo, hi, c in zip(edges, edges[1:], hist)))
         if middle / nw < 0.20:
-            print("  >> BIMODAL: almost no weights between the bounds. Hard clamps without")
-            print("     multiplicative scaling drive STDP weights to the edges. The network")
-            print("     then has no range left to learn in -- independently of trace length")
-            print("     and reward.")
+            print("  >> Less than 20 % of the weights lie between 0 and 1.")
     else:
         print("  weights not found in the state (check the keys)")
 
@@ -138,27 +124,20 @@ def report(path):
         print(f"    saturated (>0.9)    : {int((rates > 0.9).sum())} ({100.0*int((rates>0.9).sum())/rates.numel():.1f} %)")
         print(f"    near target (0.02-0.1): {int(((rates>=0.02)&(rates<=0.10)).sum())}")
         if int((rates > 0.9).sum()) > 0.2 * rates.numel():
-            print("    >> A large part of the network fires on practically every step.")
-            print("       A permanently saturated population carries no information --")
-            print("       the quiet variant of an epileptic state. The threshold")
-            print("       homeostasis pushes back, but far too slowly.")
+            print("    >> More than 20 % of the neurons fire on practically every step.")
     else:
         print("\n  Firing rates cannot be reconstructed (spike_count_window/step_count")
         print("  missing, or the window had just been reset when this was saved).")
 
-    print("\n  Reading:")
+    print("\n  Reading (this file says where the thresholds are, not what moved them;")
+    print("  analyze_substrate_health.py shows whether homeostasis applied anything):")
     if at_hi / n > 0.10:
-        print("  >10 % at the upper clamp -- the threshold homeostasis is maxed out.")
-        print("  It can no longer compensate further weight growth. The short eligibility")
-        print("  trace is then the only remaining protection, and lengthening it without")
-        print("  synaptic scaling would be reckless.")
+        print("  More than 10 % of the thresholds sit at the upper clamp.")
     elif at_hi / n > 0.01:
-        print("  First neurons sit at the clamp -- exhaustion beginning. Compare across")
-        print("  several run lengths: does the share grow?")
+        print("  1 to 10 % of the thresholds sit at the upper clamp. Compare several run")
+        print("  lengths: does the share grow?")
     else:
-        print("  The clamp is practically unused -- the hypothesis is NOT confirmed in")
-        print("  this form. Then the network stays stable by some other means, and what")
-        print("  that is remains to be established.")
+        print("  The upper clamp is practically unused.")
 
 
 def main():

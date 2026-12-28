@@ -83,35 +83,35 @@
     <div class="card">
       <h2>Status</h2>
       <div class="status ok" id="status">WAITING</div>
-      <div class="row"><span class="k">Step</span><span class="v" id="step">0</span></div>
-      <div class="row"><span class="k">Recoveries</span><span class="v" id="rec">0</span></div>
-      <div class="row"><span class="k">Steering</span><span class="v" id="steer">0.00</span></div>
+      <div class="row"><span class="k">Step</span><span class="v" id="step">&mdash;</span></div>
+      <div class="row"><span class="k">Recoveries</span><span class="v" id="rec">&mdash;</span></div>
+      <div class="row"><span class="k">Steering</span><span class="v" id="steer">&mdash;</span></div>
     </div>
 
     <div class="card att">
       <h2>IMU attitude (deg)</h2>
       <div class="axisrow"><label>Pitch</label>
         <div class="track"><div class="mid"></div><div class="fill" id="f-pitch"></div></div>
-        <div class="val" id="v-pitch">0.0</div></div>
+        <div class="val" id="v-pitch">&mdash;</div></div>
       <div class="axisrow"><label>Roll</label>
         <div class="track"><div class="mid"></div><div class="fill" id="f-roll"></div></div>
-        <div class="val" id="v-roll">0.0</div></div>
+        <div class="val" id="v-roll">&mdash;</div></div>
       <div class="axisrow"><label>Yaw</label>
         <div class="track"><div class="mid"></div><div class="fill" id="f-yaw"></div></div>
-        <div class="val" id="v-yaw">0.0</div></div>
+        <div class="val" id="v-yaw">&mdash;</div></div>
     </div>
 
     <div class="card">
       <h2>Intrinsic reward</h2>
-      <div class="big"><span id="reward">0.000</span></div>
+      <div class="big"><span id="reward">&mdash;</span></div>
       <canvas id="spark" height="64"></canvas>
     </div>
 
     <div class="card">
       <h2>Learning signals</h2>
-      <div class="row"><span class="k">SNN max correction</span><span class="v" id="snnv">0.000</span></div>
+      <div class="row"><span class="k">SNN max correction</span><span class="v" id="snnv">&mdash;</span></div>
       <div class="bar"><i id="snnb"></i></div>
-      <div class="row"><span class="k">Cerebellum max correction</span><span class="v" id="cbv">0.000</span></div>
+      <div class="row"><span class="k">Cerebellum max correction</span><span class="v" id="cbv">&mdash;</span></div>
       <div class="bar"><i id="cbb"></i></div>
     </div>
 
@@ -121,6 +121,10 @@
 (function(){
   const WS_URL = "ws://localhost:5001";
   const $ = id => document.getElementById(id);
+
+  // A value the bridge did not send is shown as a dash, never as 0.
+  const has = v => typeof v==="number" && isFinite(v);
+  const txt = (v,n) => has(v) ? v.toFixed(n) : "\u2014";
 
   // ---- reward sparkline ----
   const spark = $("spark"), sctx = spark.getContext("2d");
@@ -154,12 +158,12 @@
     if(d>=0){ f.style.left="50%"; f.style.right="auto"; f.style.width=pct+"%"; }
     else    { f.style.right="50%"; f.style.left="auto"; f.style.width=pct+"%"; }
     f.style.background = Math.abs(d)>50 ? "#ff4d5e" : (Math.abs(d)>25 ? "#ffb020" : "#00d4ff");
-    $(valId).textContent=(deg||0).toFixed(1);
+    $(valId).textContent=txt(deg,1);
   }
   function setBar(barId,valId,v,scale){
     const x=Math.max(0,Math.min(1,(v||0)/scale));
     $(barId).style.width=(x*100)+"%";
-    $(valId).textContent=(v||0).toFixed(3);
+    $(valId).textContent=txt(v,3);
   }
 
   // ---- staleness watchdog ----
@@ -173,21 +177,22 @@
   function render(m){
     lastMsg=Date.now();
     if(m.source) $("src").textContent=m.source;
-    $("step").textContent = m.step ?? 0;
-    $("rec").textContent  = m.recoveries ?? 0;
-    $("steer").textContent= (m.steering||0).toFixed(2);
+    $("step").textContent = txt(m.step,0);
+    $("rec").textContent  = txt(m.recoveries,0);
+    $("steer").textContent= txt(m.steering,2);
     $("hz").textContent   = (m.hz!=null? m.hz.toFixed(1):"--")+" Hz";
 
     const st=$("status");
-    if(m.fallen){ st.textContent="FALLEN / RECOVERING"; st.className="status fall"; }
+    if(typeof m.fallen!=="boolean"&&!has(m.fallen)){ st.textContent="UNKNOWN"; st.className="status"; }
+    else if(m.fallen){ st.textContent="FALLEN / RECOVERING"; st.className="status fall"; }
     else        { st.textContent="UPRIGHT";             st.className="status ok"; }
 
     setAxis("f-pitch","v-pitch", m.pitch);
     setAxis("f-roll","v-roll",   m.roll);
     setAxis("f-yaw","v-yaw",     m.yaw);
 
-    $("reward").textContent=(m.reward||0).toFixed(3);
-    hist.push(m.reward||0); if(hist.length>HMAX) hist.shift(); drawSpark();
+    $("reward").textContent=txt(m.reward,3);
+    if(has(m.reward)){ hist.push(m.reward); if(hist.length>HMAX) hist.shift(); drawSpark(); }
 
     setBar("snnb","snnv", m.snn_corr, 0.5);
     setBar("cbb","cbv",   m.cb_corr,  0.5);
