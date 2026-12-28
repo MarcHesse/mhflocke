@@ -1,9 +1,10 @@
 # FLOG Binary Format — Structure Documentation
 
-**MH-FLOCKE Level 15 v0.8.4**
-**Document Version:** 1.5 — December 28, 2026
+**MH-FLOCKE Level 15 v0.8.4.1**
+**Document Version:** 1.6 — December 28, 2026
 
 Changelog:
+- 1.6 (December 2026, v0.8.4.1): `dream_error` added, `c_level` described as what it is: a checklist.
 - 1.5 (December 2026, v0.8.4): FRAME_TRAINING gains the state of every Purkinje and DCN cell
   (`cb_*`), the number of incoming synapses per population, checksums of the weights and two
   error counters. FRAME_CREATURE gains the fields of the new switches (course zone, avoidance,
@@ -179,7 +180,8 @@ Recorded every 1000 steps. Contains all brain/body metrics.
 | Key                | Type   | Description                                |
 |--------------------|--------|--------------------------------------------|
 | gwt                | string | Global Workspace broadcast winner          |
-| c_level            | int    | Consciousness level (0-15)                 |
+| c_level            | int    | Integration level (0-12): a checklist of modules, no measure of consciousness |
+| dream_error        | float  | Prediction error of the last dream, measured on replayed steps; absent if none |
 | pci                | float  | Perturbational Complexity Index            |
 | spike_count        | int    | SNN spike count this interval              |
 | spike_raster       | [int]  | Per-neuron binary spikes (v0.8.1, LOG_VERSION 2). Length = total neuron count; population order input→granule→golgi→purkinje→dcn→motor_hidden→output. Absent in older logs (overlay shows `—`) |

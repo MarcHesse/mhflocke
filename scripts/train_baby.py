@@ -55,7 +55,8 @@ Usage:
 Author: MH-FLOCKE Level 15 v0.4.3
 """
 
-__version__ = "0.8.23"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+__version__ = "0.8.24"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+#   0.8.24 (28.12.2026, PATCH: recording only): FLOG field dream_error (#461).
 #   0.8.23 (28.12.2026, PATCH: text only): help for every switch, the banner shows the package version.
 #   0.8.22 (27.12.2026, PATCH: new switches, default off = bit-identical):
 #   --whole, --wire limbs, slopes, nuclei, experience, --plasticity-genome (#451),
@@ -5538,6 +5539,7 @@ def main():
                     'actor_competence': gate.actor_competence, 'cpg_weight': cpg_weight,
                     'terrain_type': terrain_cfg.terrain_type, 'terrain_difficulty': terrain_cfg.difficulty,
                     'pci': last_pci, 'consciousness_level': brain_result.get('consciousness_level', 0),
+                    **({} if creature.brain.last_dream_error is None else {'dream_error': creature.brain.last_dream_error}),
                     # Issue #57: drive loop stats
                     'behavior': current_behavior,
                     'freq_scale': current_freq_scale,

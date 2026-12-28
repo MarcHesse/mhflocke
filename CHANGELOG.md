@@ -2,6 +2,34 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.4.1 — A placeholder removed, the integration level named as what it is (2026-12-28)
+
+An outside review of the code found a value that was not measured, and a label that promised too
+much. Behaviour is unchanged: a 10k run is identical in every log field and in the checksums of the
+weights, and the reference values of v0.8.4 stay valid.
+
+- **Dream error.** `DreamEngine.dream()` always reported a prediction error of 0.0, a placeholder.
+  Nothing read the value, so learning, logs and displays were not affected. It is now measured on
+  the replayed steps, against the state that followed each of them. A dream without such steps
+  reports nothing. The new FLOG field `dream_error` carries it. In a 10k run it lies between 0.19
+  and 0.23. This defect was known and should have been listed in v0.8.4.
+- **Integration level.** The number called consciousness level (`c_level`, 0 to 12) is a checklist of
+  modules and no evidence of consciousness. Six modules count as present because they are always
+  part of the build. Measured are the accuracy of the world model, the confidence of the body
+  schema, and the number of behaviours and skills. The displays now say "Integration", the code
+  describes each step. The field name stays, so old logs remain readable.
+- **PCI.** The line at 0.31 in the displays comes from human EEG. It says nothing about this network
+  and serves as orientation only.
+
+Known and not changed here, because it would alter every run: without `--whole` the old dream still
+runs every 500 steps. It feeds the network raw sensor values, which is not the code used awake, and
+part of its steps start from random input. With `--whole`, sleep replaces it and replays what the
+network really received.
+
+New test: `tests/test_real_values.py`.
+
+Package version stamps: all eight markers now carry `0.8.4.1`.
+
 ## v0.8.4 — Loose ends connected, targets of its own, and a new reference (2026-12-28)
 
 Many modules of this project computed something that no other part read, or read the wrong thing.

@@ -22,7 +22,8 @@ v0.4.2: Baby-KI support (2026-04-21).
 v0.4.1: original 15-step architecture.
 """
 
-__version__ = "0.4.13"
+__version__ = "0.4.14"
+#   0.4.14 (28.12.2026): keeps the measured prediction error of the dream (Logbook #461).
 #   0.4.10 (23.12.2026): the Hebbian step pauses while the SNN weights are frozen
 #   (SNNController.freeze_weights, Logbook #376).
 #   0.4.9 (23.12.2026): the profiler times the real sections of a step instead of calling
@@ -164,10 +165,10 @@ class CognitiveBrain:
         )
         self.world_model = SpikingWorldModel(wm_config)
 
-        # --- Dream Engine (Level 8C: Schlafen) ---
+        # --- Dream Engine (replay) ---
         self.dream_engine = DreamEngine(self.world_model, snn)
 
-        # --- GWT Bridge (Level 6: Bewusstsein) ---
+        # --- GWT Bridge (global workspace) ---
         gwt_config = GWTBridgeConfig(
             n_neurons=min(snn.config.n_neurons, 1000),
             broadcast_strength=self.config.gwt_broadcast_strength,
@@ -283,7 +284,8 @@ class CognitiveBrain:
         self._cumulative_curiosity = 0.0
         self._empowerment_reward = 0.0
         self._gwt_winner = ''
-        self._consciousness_level = 0
+        self._consciousness_level = 0      # a checklist, see EmbodiedMetacognition
+        self.last_dream_error = None       # nothing dreamed yet
 
         # ==========================================================
         # Baby-KI state (v0.4.2)
@@ -687,7 +689,7 @@ class CognitiveBrain:
             n_episodes=len(self.memory.episodes),
             behavior_count=n_behaviors,
             skill_count=n_skills,
-            modules_active={
+            modules_active={          # True: always part of this build, not a measurement
                 'world_model': True,
                 'body_schema': True,
                 'emotions': True,
@@ -889,6 +891,7 @@ class CognitiveBrain:
                 n_steps=self.config.dream_steps,
                 replay_ratio=self.config.dream_replay_ratio)
             self._has_dreamed = True
+            self.last_dream_error = dream_result['mean_prediction_error']
             # Memory Consolidation
             consolidation = self.memory.consolidate()
             # synaptogenesis consolidation: experiences -> concepts

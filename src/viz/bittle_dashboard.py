@@ -7,7 +7,7 @@ PIL-based dashboard overlay for video rendering.
 to the Bittle-only naming. go2_dashboard.py remains as a back-compat shim.)
 """
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 __logbook__ = 152
 
 import gc
@@ -413,9 +413,9 @@ def _widget_brain_status(w, h, s):
     d.text((w - 60, y), f'#{ball_ep}', fill=(*PINK, 220), font=_f(_fs, True))
     y += line
 
-    # Consciousness Level
+    # Integration level: a checklist of modules, see embodied_metacognition.py
     cl = s.get('c_level', 0)
-    d.text((10, y), 'Conscious', fill=(*GREY, 200), font=_f(_fs))
+    d.text((10, y), 'Integration', fill=(*GREY, 200), font=_f(_fs))
     d.text((w - 60, y), f'L{cl}', fill=(*ICE, 220), font=_f(_fs, True))
     y += line
 
@@ -628,7 +628,7 @@ def _widget_valence_arousal(w, h, s):
 
 
 def _widget_pci(w, h, s):
-    """PCI consciousness index."""
+    """Perturbational complexity of the network. The line at 0.31 comes from human EEG and is orientation only."""
     panel, d = _glass(w, h)
     pci = s.get('pci', 0.0)
     cl = s.get('consciousness_level', s.get('c_level', 0))

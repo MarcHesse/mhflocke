@@ -58,7 +58,7 @@ class InnerState:
     
     # What do I know about myself?
     knowledge_count: int = 0     # how much do I know?
-    consciousness_level: int = 0 # 0 to 7
+    consciousness_level: int = 0 # integration level, 0 to 12
     
     # What was I a moment ago? (previous self-observation, the strange loop)
     previous_self: str = ""      # last description of itself
@@ -359,7 +359,7 @@ class InnerLifeMonitor:
         return 0
     
     def _read_consciousness_level(self) -> int:
-        """Current consciousness level (0 to 7), a metric of the project."""
+        """Integration level (0 to 12), a checklist, see embodied_metacognition.py."""
         if not self.system:
             return 0
         try:

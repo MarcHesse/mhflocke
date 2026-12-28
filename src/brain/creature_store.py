@@ -792,7 +792,7 @@ class CreatureStore:
         # Consciousness
         dc = b.consciousness_level - a.consciousness_level
         arrow = '↑' if dc > 0 else '↓' if dc < 0 else '='
-        lines.append(f"  {'Consciousness':20s} {'C'+str(a.consciousness_level):>12s} {'C'+str(b.consciousness_level):>12s} {arrow} {dc:+d}")
+        lines.append(f"  {'Integration level':20s} {'C'+str(a.consciousness_level):>12s} {'C'+str(b.consciousness_level):>12s} {arrow} {dc:+d}")
         
         # Neurons
         lines.append(f"  {'Neurons':20s} {a.n_neurons:12,d} {b.n_neurons:12,d}")

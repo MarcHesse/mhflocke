@@ -13,12 +13,12 @@ pattern generator, embodied emotions, and reward-modulated spike-timing-dependen
 SNN + cerebellum are designed to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.4).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.4.1).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
 
-> **Status in v0.8.4.** In the default configuration the learning path does not yet do what the
+> **Status in v0.8.4.1.** In the default configuration the learning path does not yet do what the
 > architecture describes: in simulation the decoded R-STDP output does not reach the joints, the
 > R-STDP timing rule has an inverted sign, several modules compute values that nobody reads, and
 > on the Bittle the cerebellum did not make the torso calmer. Each defect has an opt-in repair;
@@ -56,6 +56,10 @@ activity-dependent synaptogenesis.
 at a time) are hardwired. Learned are what it fears, the map of the place, what it expects where,
 what it likes, and the steering against a steady drift. SNN and cerebellum contribute about 8 % of
 the joint command; the rest is the innate gait.
+
+**No claim of consciousness:** the integration level shown in the displays (`c_level`, 0 to 12) is a
+checklist of modules, and the PCI is a complexity measure of the network. Neither is evidence that
+the system experiences anything.
 
 The interesting behaviour lives in the interaction: reflexes provide the scaffold, learning
 refines it. This is a design principle, not a limitation.

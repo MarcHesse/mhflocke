@@ -4,7 +4,7 @@ MH-FLOCKE — World Model v0.4.1
 Spiking world model with prediction error and dream-based consolidation.
 """
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 __logbook__ = 104
 
 import torch
@@ -203,6 +203,8 @@ class DreamEngine:
         """
         Dream phase: offline learning.
         replay_ratio of the steps are replay, the rest is hallucination.
+        mean_prediction_error is measured on the replayed steps against the state that followed. A
+        hallucinated step has nothing to compare with, so without a replayed step it is None (#461).
         """
         n_replay = 0
         n_hallucination = 0
@@ -237,6 +239,9 @@ class DreamEngine:
 
                 n_replay += 1
                 rewards.append(reward)
+                if idx + 1 < buffer_size:        # what really came next is stored: compare, same measure as train_step
+                    after = self._buffer[idx + 1][0].to(predicted.device)[:self.world_model.config.n_output]
+                    errors.append(torch.mean((predicted - after) ** 2).item())
 
             else:
                 # Halluzination: World Model generiert
@@ -253,12 +258,10 @@ class DreamEngine:
 
                 n_hallucination += 1
 
-            errors.append(0.0)  # Placeholder
-
         return {
             'n_replay_steps': n_replay,
             'n_hallucination_steps': n_hallucination,
-            'mean_prediction_error': float(np.mean(errors)) if errors else 0.0,
+            'mean_prediction_error': float(np.mean(errors)) if errors else None,
             'mean_reward': float(np.mean(rewards)) if rewards else 0.0,
         }
 

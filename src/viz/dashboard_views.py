@@ -21,7 +21,7 @@ Usage:
     start_websocket(app)
 """
 
-__version__ = "1.1"      # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "1.2"      # module version (MAJOR.MINOR; MAJOR = contract change)
 __logbook__ = 61         # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
@@ -296,7 +296,7 @@ TRAINING_HTML = r"""<!DOCTYPE html>
     <div class="sub">Falls: <span id="v-falls" class="red">0</span></div>
   </div>
   <div class="card">
-    <h3>Consciousness</h3>
+    <h3>Integration level</h3>
     <div class="big-value" id="v-clevel">L0</div>
     <div class="sub">Emotion: <span id="v-emotion">—</span></div>
   </div>
@@ -466,7 +466,7 @@ REPLAY_HTML = r"""<!DOCTYPE html>
     <div class="sub">Best: <span id="v-best">0.00m</span></div>
   </div>
   <div class="card">
-    <h3>Consciousness</h3>
+    <h3>Integration level</h3>
     <div class="big-value" id="v-clevel">L0</div>
     <div class="sub" id="v-emotion">neutral</div>
   </div>

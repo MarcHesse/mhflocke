@@ -23,7 +23,7 @@ Usage:
     editor.print_chapters()
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __logbook__ = 154
 
 import csv
@@ -429,7 +429,7 @@ class EventDetector:
                 events.append(Event(
                     step=r.step, time_sec=r.time_sec,
                     event_type='consciousness_up',
-                    title=f'Consciousness Level {r.consciousness_level}',
+                    title=f'Integration Level {r.consciousness_level}',
                     emoji='\U0001F9E0', color=CYAN_ACCENT, priority=3,
                     effect='glow', duration_steps=1000))
                 last_level = r.consciousness_level
@@ -1265,7 +1265,7 @@ class FlockeEditor:
         if tl.rows:
             last = tl.rows[-1]
             print(f"    Letzte Emotion: {last.dominant_emotion}")
-            print(f"    Consciousness: Level {last.consciousness_level}")
+            print(f"    Integration: Level {last.consciousness_level}")
             print(f"    Episoden: {last.n_episodes}")
             print(f"    Konzepte: {last.concept_count}")
             print(f"    Skill: {last.skill}")
