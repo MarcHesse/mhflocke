@@ -4,7 +4,7 @@ MH-FLOCKE — Terrain Reflex v0.4.1
 Adaptive reflexes for terrain variation.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __logbook__ = 111
 
 import numpy as np
@@ -59,6 +59,7 @@ class FootContactSensor:
     def __init__(self):
         self._foot_geom_ids = {}   # name → geom_id
         self._initialized = False
+        self._foot_bodies = {}       # --wire limbs: body -> foot, for robots whose feet have no geom of their own
         
         # Per-foot state
         self.contacts = np.zeros(4, dtype=bool)       # is foot touching ground?
@@ -82,19 +83,42 @@ class FootContactSensor:
         else:
             print(f'  FootContactSensor: INCOMPLETE — found {len(self._foot_geom_ids)}/4 feet')
     
+    def feel_with(self, model, bodies):
+        """These bodies are the feet (order FL, FR, RL, RR)."""
+        import mujoco
+        ids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, b) for b in bodies]
+        if min(ids) < 0:
+            raise ValueError(f'feet missing in the model: {[b for b, i in zip(bodies, ids) if i < 0]}')
+        self._foot_bodies = {i: leg for leg, i in enumerate(ids)}
+
+    def _feel(self, model, data):
+        import mujoco
+        force = np.zeros(6)
+        for ci in range(data.ncon):
+            c = data.contact[ci]
+            a, b = int(model.geom_bodyid[c.geom1]), int(model.geom_bodyid[c.geom2])
+            for foot, other in ((a, b), (b, a)):
+                leg = self._foot_bodies.get(foot)
+                if leg is not None and model.body_rootid[other] != model.body_rootid[foot]:
+                    self.contacts[leg] = True
+                    mujoco.mj_contactForce(model, data, ci, force)
+                    self.forces[leg] = max(self.forces[leg], abs(force[0]))
+
     def update(self, model, data, step: int):
         """Read contact data from MuJoCo. Call every simulation step."""
         import mujoco
         
-        if not self._initialized:
+        if not self._initialized and not self._foot_bodies:
             return
             
         self.prev_contacts[:] = self.contacts
         self.contacts[:] = False
         self.forces[:] = 0.0
         
+        if self._foot_bodies:
+            self._feel(model, data)
         # Check all active contacts
-        for ci in range(data.ncon):
+        for ci in range(data.ncon if not self._foot_bodies else 0):
             contact = data.contact[ci]
             g1, g2 = int(contact.geom1), int(contact.geom2)
             
@@ -185,6 +209,8 @@ class TerrainReflex:
             'terrain_amp_scale': 1.0,
         }
     
+    nose_up, _loads = 1.0, None      # see for_small_body
+
     def compute(self, sensor_data: Dict) -> np.ndarray:
         """
         Compute terrain reflex corrections.
@@ -236,7 +262,7 @@ class TerrainReflex:
         
         # Get sensor values
         euler = sensor_data.get('orientation_euler', np.zeros(3))
-        pitch = float(euler[1])  # positive = nose up = uphill
+        pitch = float(euler[1]) * self.nose_up  # positive = nose up = uphill
         roll = float(euler[0])   # positive = right side down
         
         foot_forces = sensor_data.get('foot_forces', np.zeros(4))
@@ -302,12 +328,12 @@ class TerrainReflex:
             # Left/right asymmetry
             left_force = self._force_ema[0] + self._force_ema[2]   # FL + RL
             right_force = self._force_ema[1] + self._force_ema[3]  # FR + RR
-            lr_imbalance = (right_force - left_force) / (total_force + 1e-6)
+            lr_imbalance = (right_force - left_force) / (total_force + 1e-6) - self._usual(0, (right_force - left_force) / (total_force + 1e-6))
             
             # Front/rear asymmetry
             front_force = self._force_ema[0] + self._force_ema[1]  # FL + FR
             rear_force = self._force_ema[2] + self._force_ema[3]   # RL + RR
-            fr_imbalance = (rear_force - front_force) / (total_force + 1e-6)
+            fr_imbalance = (rear_force - front_force) / (total_force + 1e-6) - self._usual(1, (rear_force - front_force) / (total_force + 1e-6))
             
             # Correct: shift weight toward lighter side
             for leg in range(4):
@@ -348,6 +374,23 @@ class TerrainReflex:
         
         return corrections
     
+    def for_small_body(self):
+        """--wire slopes: the Bittle, 500 steps a second and more weight in front.
+
+        The smoothing was made for a slower loop and followed every single step of the trot; now it takes about
+        a second. The load reflex answers to what differs from the usual load of this body (some 10 s), not to
+        the load itself: a head in front is not a slope. orientation_euler[1] is positive when the nose goes DOWN.
+        """
+        self.nose_up, self.config.ema_alpha, self._loads = -1.0, 0.002, [[0.0, 0], [0.0, 0]]
+
+    def _usual(self, i, now):
+        if self._loads is None:
+            return 0.0
+        u = self._loads[i]
+        u[1] += 1
+        u[0] += max(0.0002, 1.0 / u[1]) * (now - u[0])
+        return u[0]
+
     def get_stats(self) -> Dict:
         """Return stats for logging."""
         return dict(self.stats)

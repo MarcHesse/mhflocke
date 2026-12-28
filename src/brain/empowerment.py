@@ -4,7 +4,9 @@ MH-FLOCKE — Empowerment Drive v0.4.1
 Intrinsic motivation from action-state mutual information.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
+#   0.4.2 (23.12.2026): an error in compute_empowerment() is raised instead of
+#   returning 0.0 as if it were a measurement (Logbook #394, #395).
 __logbook__ = 95
 
 import numpy as np
@@ -24,8 +26,8 @@ class EmpowermentConfig:
 
 class EmpowermentDrive:
     """
-    Intrinsische Motivation durch Handlungsfähigkeit.
-    Kreatur maximiert ihren Einfluss auf die Welt.
+    Intrinsic motivation from the ability to act.
+    The creature maximises its influence on the world.
     """
 
     def __init__(self, config: EmpowermentConfig = None):
@@ -43,8 +45,8 @@ class EmpowermentDrive:
 
     def compute_empowerment(self) -> float:
         """
-        Approximation der Mutual Information Action→State.
-        Hohe Varianz der States bei verschiedenen Actions = hohe Empowerment.
+        Approximates the mutual information action -> state.
+        High variance of the states over different actions = high empowerment.
         """
         if len(self._action_history) < 20:
             return 0.0
@@ -52,28 +54,25 @@ class EmpowermentDrive:
         actions = np.array(list(self._action_history))
         states = np.array(list(self._state_history))
 
-        try:
-            action_magnitudes = np.linalg.norm(actions, axis=1)
-            median_mag = np.median(action_magnitudes)
+        action_magnitudes = np.linalg.norm(actions, axis=1)
+        median_mag = np.median(action_magnitudes)
 
-            low_mask = action_magnitudes <= median_mag
-            high_mask = action_magnitudes > median_mag
+        low_mask = action_magnitudes <= median_mag
+        high_mask = action_magnitudes > median_mag
 
-            if np.sum(low_mask) < 5 or np.sum(high_mask) < 5:
-                return 0.0
-
-            mean_diff = np.linalg.norm(
-                np.mean(states[high_mask], axis=0) - np.mean(states[low_mask], axis=0))
-            var_total = np.mean(np.var(states, axis=0)) + 1e-8
-
-            empowerment = float(np.clip(mean_diff / var_total, 0, self.config.max_reward))
-            self.last_empowerment = empowerment
-            return empowerment
-        except Exception:
+        if np.sum(low_mask) < 5 or np.sum(high_mask) < 5:
             return 0.0
 
+        mean_diff = np.linalg.norm(
+            np.mean(states[high_mask], axis=0) - np.mean(states[low_mask], axis=0))
+        var_total = np.mean(np.var(states, axis=0)) + 1e-8
+
+        empowerment = float(np.clip(mean_diff / var_total, 0, self.config.max_reward))
+        self.last_empowerment = empowerment
+        return empowerment
+
     def compute_reward(self) -> float:
-        """Empowerment als gewichteter Reward."""
+        """Empowerment as a weighted reward."""
         return self.compute_empowerment() * self.config.weight
 
     def reset(self):

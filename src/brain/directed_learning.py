@@ -28,7 +28,7 @@ Memory: ~1KB for adaptation history.
 Author: MH-FLOCKE Level 15 v0.7.0
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 __logbook__ = 109
 
 import numpy as np
@@ -111,6 +111,7 @@ class DirectedLearning:
 
         # Hypothesis queue
         self._hypotheses: List[Hypothesis] = []
+        self.takes_suggestions = False
 
         # Current best known adaptation per context
         self._best_adaptations: Dict[str, Adaptation] = {}
@@ -126,6 +127,11 @@ class DirectedLearning:
         self._step_count = 0
         self._adaptations_tried = 0
         self._adaptations_successful = 0
+
+    def suggest(self, description: str, parameter: str, value: float, priority: float) -> None:
+        """A hypothesis from elsewhere joins the queue (--wire hypotheses)."""
+        self.takes_suggestions = True
+        self._hypotheses.append(Hypothesis(description=description, parameter=parameter, value=value, priority=priority))
 
     def should_evaluate(self, step: int) -> bool:
         """Check if it's time to evaluate/adapt."""
@@ -162,6 +168,8 @@ class DirectedLearning:
         """
         self._step_count = step
         result = {'action': 'none', 'hypothesis': None, 'adaptation': None}
+        if self.takes_suggestions:      # tried ones leave the queue; before, the first batch blocked it for the rest of the life
+            self._hypotheses = [h for h in self._hypotheses if not h.tested]
 
         # --- Phase 1: Evaluate running hypothesis ---
         if self._current_hypothesis and (step - self._test_start_step) >= self.test_duration:
@@ -328,7 +336,7 @@ class DirectedLearning:
         if hyp.parameter.startswith('leg_amplitude_'):
             leg = hyp.parameter.replace('leg_amplitude_', '')
             self.leg_amplitude_scales[leg] = hyp.value
-            if cpg and hasattr(cpg, '_leg_amplitude_scale'):
+            if cpg and getattr(cpg, '_leg_amplitude_scale', None) is not None:
                 leg_idx = {'FL': 0, 'FR': 1, 'RL': 2, 'RR': 3}.get(leg)
                 if leg_idx is not None:
                     cpg._leg_amplitude_scale[leg_idx] = hyp.value
@@ -358,7 +366,7 @@ class DirectedLearning:
             }
             self.freq_scale_modifier = 1.0
             self.amp_scale_modifier = 1.0
-            if cpg and hasattr(cpg, '_leg_amplitude_scale'):
+            if cpg and getattr(cpg, '_leg_amplitude_scale', None) is not None:
                 cpg._leg_amplitude_scale = [1.0, 1.0, 1.0, 1.0]
 
     def _remember(self, adaptation: Adaptation) -> None:

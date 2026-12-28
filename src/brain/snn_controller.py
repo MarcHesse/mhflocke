@@ -16,7 +16,9 @@ v0.5.0: Per-population Izhikevich (a,b,c,d) parameters + recovery variable u.
          Issue #106: Performance optimizations (torch.no_grad, pre-alloc).
 """
 
-__version__ = "0.5.5"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.8"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.6 (23.12.2026): freeze_weights() / weights_checksum() / verify_frozen_weights()
+#   for control runs without learning (Logbook #376). Not frozen = unchanged.
 #   0.5.5 (17.10.2026): SNNConfig.rstdp_w_max (default 1.0 = unchanged): bound
 #   of R-STDP weights (+-w_max). snn_builder creates motor_hidden -> output
 #   with 0.8-1.5, so the first R-STDP step clips everything above 1.0.
@@ -33,6 +35,7 @@ __version__ = "0.5.5"     # module version (MAJOR.MINOR; MAJOR = contract change
 __logbook__ = 22          # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
+import zlib
 import torch
 import torch.nn as nn
 from typing import Dict, Optional, Tuple, List
@@ -98,54 +101,54 @@ class SNNConfig:
     stdp_lr: float = 0.01
     surrogate_gradient: str = 'fast_sigmoid'
 
-    # Reward baseline (25./26.07.2026, Logbuch #215).
-    # apply_rstdp moduliert per Default mit dem ROHWERT des Lernsignals.
-    # GEMESSEN (Lauf v043_1785080567, Seed 42): der Modulator hat Mittel -0.10
-    # und ist nur zu 8,2 % positiv -- also naeherungsweise gleichfoermige
-    # ABSCHWAECHUNG. Grund: bei |PE| > 0.05 rechnet apply_rstdp
-    # 0.1 * R + 0.9 * (-PE); dieser Zweig dominiert, PE ist positiv.
-    # (Die urspruengliche Vermutung lautete umgekehrt ">90 % positiv, degeneriert
-    # zu Hebb'schem Potenzieren" -- das war im Vorzeichen falsch.)
-    # So oder so: ein Modulator mit zu 92 % gleichem Vorzeichen unterscheidet
-    # nicht zwischen Beitrag und Nicht-Beitrag. Der Docstring von apply_rstdp
-    # nennt die richtige Definition -- Dopamin kodiert "better than expected"
-    # (Schultz 1997) -- sie war nur nicht implementiert.
-    # reward_baseline=True zieht einen gleitenden Erwartungswert ab und macht den
-    # Modulator mittelwertfrei (gemessen: 47,6 % positiv, Streuung bleibt).
-    # Default False -> bit-identisch zum bisherigen Verhalten.
+    # Reward baseline (25./26.07.2026, Logbook #215).
+    # By default apply_rstdp modulates with the RAW value of the learning signal.
+    # MEASURED (run v043_1785080567, seed 42): the modulator has a mean of -0.10
+    # and is positive in only 8.2 % of steps -- an almost uniform
+    # DEPRESSION. Reason: for |PE| > 0.05 apply_rstdp computes
+    # 0.1 * R + 0.9 * (-PE); this branch dominates, PE is positive.
+    # (The first guess was the reverse, ">90 % positive, degenerates into
+    # Hebbian potentiation" -- its sign was wrong.)
+    # Either way: a modulator with the same sign in 92 % of steps cannot
+    # tell contribution from no contribution. The docstring of apply_rstdp
+    # gives the right definition -- dopamine codes "better than expected"
+    # (Schultz 1997) -- it just was not implemented.
+    # reward_baseline=True subtracts a moving expectation and gives the
+    # modulator zero mean (measured: 47.6 % positive, spread unchanged).
+    # Default False -> bit-identical to the former behaviour.
     reward_baseline: bool = False
     reward_baseline_alpha: float = 0.01   # EMA-Rate; 0.01 ~ Zeitkonstante 100 Updates
 
-    # Mischung Belohnung / Vorhersagefehler im Lernsignal (26.07.2026, #215).
-    # apply_rstdp rechnet bei |PE| > pe_threshold:
+    # Mix of reward and prediction error in the learning signal (26.07.2026, #215).
+    # apply_rstdp computes, where |PE| > pe_threshold:
     #     combined = (1 - pe_blend) * R + pe_blend * (-PE)
-    # GEMESSEN (v043_1785083780, Seed 42, 10k): Der PE-Zweig greift zu 98,7 % --
-    # der andere Zweig ist praktisch toter Code. |PE| liegt im Mittel bei 0.2004
-    # gegen eine Schwelle von 0.05, also viermal darueber; die Schwelle trennt
-    # nichts. Beitragsanteile am Betrag: R 29,2 %, PE 70,8 %.
-    # Folge: 0.9 * 0.2004 = 0.18 ist ein nahezu KONSTANTER negativer Sockel; das
-    # Lernsignal besteht aus diesem Sockel plus einer kleinen Schwankung, die
-    # ueberwiegend aus dem PE stammt und nicht aus den intrinsischen Antrieben.
-    # pe_blend senken => Neugier, Empowerment, Vestibulaer und Propriozeption
-    # bekommen mehr Gewicht im Lernen. Default 0.9 -> bit-identisch.
+    # MEASURED (v043_1785083780, seed 42, 10k): the PE branch is taken in 98.7 % --
+    # the other branch is practically dead code. |PE| is 0.2004 on average
+    # against a threshold of 0.05, four times above it; the threshold separates
+    # nothing. Shares of the magnitude: R 29.2 %, PE 70.8 %.
+    # Consequence: 0.9 * 0.2004 = 0.18 is an almost CONSTANT negative offset; the
+    # learning signal is this offset plus a small fluctuation that comes
+    # mostly from the PE and not from the intrinsic drives.
+    # Lower pe_blend => curiosity, empowerment, vestibular sense and proprioception
+    # get more weight in learning. Default 0.9 -> bit-identical.
     pe_blend: float = 0.9
     pe_threshold: float = 0.05
 
-    # Eligibility-Trace (26.07.2026, #215).
-    # BEFUND: _trace_decay = 0.95 bediente ZWEI biologisch verschiedene Dinge --
-    #   (a) den STDP-Spurspeicher, also das KOINZIDENZFENSTER zwischen prae- und
-    #       postsynaptischem Spike (biologisch ~20 ms), und
-    #   (b) die ELIGIBILITY, also wie lange eine Koinzidenz auf Belohnung wartet
-    #       (biologisch 0,3-2 s, Dopamin-Fenster, Yagishita et al. 2014).
-    # Das sind zwei Groessenordnungen Unterschied an einer einzigen Konstante.
-    # Wer den Trace verlaengert, um Credit Assignment zu ermoeglichen, verbreitert
-    # zwangsläufig auch das Koinzidenzfenster und macht STDP unspezifisch.
-    # Bei 0.95 pro SNN-Schritt und --snn-substeps 10 ergibt das 0.60 pro
-    # Regelschritt, Halbwertszeit ~1,35 Regelschritte -- verzoegerte Belohnung ist
-    # damit strukturell nicht lernbar.
-    # eligibility_decay=None -> nimmt _trace_decay => bit-identisch.
-    # eligibility_consume: Faktor, mit dem die Eligibility nach jedem apply_rstdp
-    # verbraucht wird (bisher fest 0.3).
+    # Eligibility trace (26.07.2026, #215).
+    # FINDING: _trace_decay = 0.95 served TWO biologically different things --
+    #   (a) the STDP spike trace, i.e. the COINCIDENCE WINDOW between pre- and
+    #       postsynaptic spike (about 20 ms in biology), and
+    #   (b) the ELIGIBILITY, i.e. how long a coincidence waits for a reward
+    #       (0.3-2 s in biology, dopamine window, Yagishita et al. 2014).
+    # That is a difference of two orders of magnitude in one constant.
+    # Lengthening the trace to allow credit assignment inevitably widens
+    # the coincidence window, too, and makes STDP unspecific.
+    # With 0.95 per SNN step and --snn-substeps 10 this gives 0.60 per
+    # control step, a half-life of ~1.35 control steps -- so delayed reward
+    # cannot be learned by construction.
+    # eligibility_decay=None -> takes _trace_decay => bit-identical.
+    # eligibility_consume: factor by which the eligibility is used up after each
+    # apply_rstdp (formerly fixed at 0.3).
     eligibility_decay: Optional[float] = None
     eligibility_consume: float = 0.3
 
@@ -246,8 +249,8 @@ class SNNController:
         self._pre_trace = self._trace
         self._post_trace = self._trace
         self._trace_decay = 0.95
-        # Eigene Zeitkonstante fuer die Eligibility (siehe SNNConfig).
-        # None => identisch zum Spurspeicher => bit-identisch zum alten Verhalten.
+        # separate time constant of the eligibility (see SNNConfig).
+        # None => same as the spike trace => bit-identical to the former behaviour.
         _ed = getattr(config, 'eligibility_decay', None)
         self._elig_decay = self._trace_decay if _ed is None else float(_ed)
         self._eligibility = torch.zeros(1, device=self.device, dtype=self.dtype)
@@ -255,6 +258,8 @@ class SNNController:
         # --- Connectivity ---
         self._population_connections: List[Tuple[str, str, float, Tuple[float, float]]] = []
         self.weights: Optional[torch.Tensor] = None
+        self._weights_frozen = False          # set by freeze_weights() (#376)
+        self._frozen_checksum: Optional[int] = None
         self._weight_indices: Optional[torch.Tensor] = None
         self._weight_values: Optional[torch.Tensor] = None
         self._n_synapses = 0
@@ -269,7 +274,7 @@ class SNNController:
         self._last_adapt_mean = 0.0
         self._last_adapt_max = 0.0
         self._homeo_updates = 0
-        # Erwartungswert der Belohnung (siehe SNNConfig.reward_baseline).
+        # Expected value of the reward (see SNNConfig.reward_baseline).
         self._reward_ema = 0.0
         self._last_modulator = 0.0
         self._rstdp_calls = 0
@@ -292,6 +297,9 @@ class SNNController:
         self._izh_b = torch.full((n,), 0.2, device=self.device, dtype=self.dtype)
         self._izh_c = torch.full((n,), -65.0, device=self.device, dtype=self.dtype)
         self._izh_d = torch.full((n,), 8.0, device=self.device, dtype=self.dtype)
+        self.serotonin_ahp = 0.0       # --wire serotonin: share of the after-spike recovery that 5-HT can take away
+        self.cell_current = None       # --wire nuclei: (cells, current), set by the cerebellum in every step
+        self.golgi_current = 0.0       # --wire golgi: inhibitory current per unit of raised granule cell threshold
         self._u = torch.zeros(n, device=self.device, dtype=self.dtype)
         self._izh_enabled = torch.zeros(n, device=self.device, dtype=torch.bool)
 
@@ -315,6 +323,51 @@ class SNNController:
 
         # --- Simulation Counter ---
         self.step_count = 0
+
+    # ========================================================================
+    # FROZEN WEIGHTS (control group, Logbook #376)
+    # ========================================================================
+
+    @property
+    def _weight_values(self) -> Optional[torch.Tensor]:
+        return self.__dict__.get('_weight_values')
+
+    @_weight_values.setter
+    def _weight_values(self, value):
+        # The known writers check _weights_frozen themselves. Anything that still gets here
+        # is a writer nobody thought of, and has to be seen.
+        if self.__dict__.get('_weights_frozen'):
+            raise RuntimeError('SNN weights are frozen, but something tried to write them')
+        self.__dict__['_weight_values'] = value
+
+    def freeze_weights(self):
+        """Hold all synapses and weights for the rest of the run.
+
+        The bounds are applied first, as the first R-STDP step of a learning run does:
+        snn_builder creates motor_hidden -> output with 0.8-1.5, w_max is 1.0 by default.
+        """
+        if self._weights_frozen:
+            return
+        if self._weight_values is not None and self._n_synapses > 0:
+            self._clip_weights()
+            if getattr(self, '_synaptic_scaling', False):
+                self._apply_synaptic_scaling()
+            self._rebuild_sparse_weights()
+        self._weights_frozen = True
+        self._frozen_checksum = self.weights_checksum()
+
+    def weights_checksum(self) -> int:
+        """CRC32 over synapse indices and weight values."""
+        crc = 0
+        for t in (self._weight_indices, self._weight_values):
+            if t is not None:
+                crc = zlib.crc32(t.detach().cpu().contiguous().numpy().tobytes(), crc)
+        return crc
+
+    def verify_frozen_weights(self):
+        """Raise if frozen weights changed after all, e.g. by writing into the tensor."""
+        if self._weights_frozen and self.weights_checksum() != self._frozen_checksum:
+            raise RuntimeError('frozen SNN weights have changed')
 
     # ========================================================================
     # CONNECTIVITY
@@ -354,6 +407,18 @@ class SNNController:
         self._weight_values = weights
         self._n_synapses = n_connections
         self._rebuild_sparse_weights()
+
+    def _recovery_step(self) -> torch.Tensor:
+        """What a spike adds to the recovery variable u: this model's afterhyperpolarisation (Izhikevich 2003, d).
+
+        Serotonin makes it smaller. As with the other effects of neuromodulators the cerebellar cells are left out.
+        """
+        if not self.serotonin_ahp:
+            return self._izh_d
+        off = 2.0 * self.serotonin_ahp * (self.neuromod_levels['5ht'] - 0.5) * self.neuromod_sensitivity[:, 1]
+        if self.protected_populations:
+            off = off.masked_fill(self._get_protected_neuron_mask(), 0.0)
+        return self._izh_d * (1.0 - off.clamp(-1.0, 0.9))
 
     def _rebuild_sparse_weights(self):
         """Rebuild sparse weight matrix from indices and values."""
@@ -447,6 +512,12 @@ class SNNController:
             # 5a. External input
             if external_input is not None:
                 self._I_syn_buf.add_(external_input)
+            if self.golgi_current:                      # tonic GABA; 0.5 is the resting value of the Golgi control
+                grc = self.populations['granule_cells']
+                self._I_syn_buf[grc] -= self.golgi_current * (self._thresholds[grc] - 0.5)
+
+            if self.cell_current is not None:
+                self._I_syn_buf[self.cell_current[0]] += self.cell_current[1]
 
             # 5b. Izhikevich dynamics — all-izh fast path with in-place ops
             if self._all_izh:
@@ -493,7 +564,7 @@ class SNNController:
                 torch.ge(self.V, 30.0, out=self.spikes)
                 if self.spikes.any():
                     self.V[self.spikes] = self._izh_c[self.spikes]
-                    self._u[self.spikes] = self._u[self.spikes] + self._izh_d[self.spikes]
+                    self._u[self.spikes] = self._u[self.spikes] + self._recovery_step()[self.spikes]
             else:
                 # Mixed path (large networks or legacy)
                 izh_mask = self._izh_enabled
@@ -573,8 +644,8 @@ class SNNController:
                       sf[post_idx] * self._trace[pre_idx])
             if self.config.stdp_causal:
                 d_elig = -d_elig   # #339: pre-before-post potentiates
-            # Eigene Zeitkonstante: die Eligibility wartet auf Belohnung, der
-            # Spurspeicher oben misst Koinzidenz. Zwei Rollen, zwei Konstanten.
+            # separate time constant: the eligibility waits for reward, the
+            # spike trace above measures coincidence. Two roles, two constants.
             self._eligibility.mul_(self._elig_decay).add_(d_elig)
 
         # 8. Spike count for homeostasis — reuse sf
@@ -662,19 +733,19 @@ class SNNController:
             self._pe_branch_hits += 1
         else:
             combined_signal = reward_signal
-        # Anteile getrennt festhalten (26.07.2026): Wenn der PE-Zweig fast immer
-        # greift, bestimmt die intrinsische Belohnung das Lernen nur zu 10 %.
-        # Der PE hier ist der ARGUMENTWERT von apply_rstdp -- nicht zwingend
-        # dasselbe wie das FLOG-Feld 'pred_error' aus dem Forward-Modell.
+        # keep the parts separately (26.07.2026): if the PE branch is taken almost
+        # always, the intrinsic reward determines only 10 % of the learning.
+        # The PE here is the ARGUMENT of apply_rstdp -- not necessarily
+        # the same as the FLOG field 'pred_error' of the forward model.
         self._last_pe = float(prediction_error)
         self._last_reward_in = float(reward_signal)
         self._last_combined = float(combined_signal)
 
-        # Schultz 1997: Dopamin kodiert die ABWEICHUNG von der Erwartung, nicht
-        # den Rohwert. Ohne diesen Abzug ist der Modulator >90 % der Zeit positiv
-        # und dw damit fast immer positiv -- verstaerkt wird alles, was aktiv war.
-        # Mit Abzug wird der Modulator mittelwertfrei: besser als erwartet
-        # verstaerkt, schlechter als erwartet schwaecht ab.
+        # Schultz 1997: dopamine codes the DEVIATION from the expectation, not
+        # the raw value. Without this subtraction the modulator has the same sign almost
+        # all the time, and so has dw -- whatever was active is changed the same way.
+        # With it the modulator has zero mean: better than expected
+        # strengthens, worse than expected weakens.
         if self.config.reward_baseline:
             modulator = combined_signal - self._reward_ema
             a = self.config.reward_baseline_alpha
@@ -684,15 +755,27 @@ class SNNController:
         self._last_modulator = float(modulator)
         self._rstdp_calls += 1
 
-        dw = lr * modulator * elig_clipped
-        dw = dw.clamp(-0.05, 0.05)
+        if not self._weights_frozen:
+            dw = lr * modulator * elig_clipped
+            dw = dw.clamp(-0.05, 0.05)
 
-        if self.protected_populations:
-            protected_mask = self._get_protected_synapse_mask()
-            dw[protected_mask] = 0.0
+            if self.protected_populations:
+                protected_mask = self._get_protected_synapse_mask()
+                dw[protected_mask] = 0.0
 
-        self._weight_values = self._weight_values + dw
+            self._weight_values = self._weight_values + dw
+            self._clip_weights()
 
+            if getattr(self, '_synaptic_scaling', False):
+                self._apply_synaptic_scaling()
+
+        self._eligibility *= getattr(self.config, 'eligibility_consume', 0.3)
+
+        # Update weight representation — mark dirty, rebuild lazily in next forward()
+        self._dense_weights_dirty = True
+
+    def _clip_weights(self):
+        """Weight bounds of R-STDP: sign by neuron type, size by rstdp_w_max."""
         _wmax = float(getattr(self.config, 'rstdp_w_max', 1.0))
         exc_mask = self.neuron_types[self._weight_indices[0]] > 0
         _proj = getattr(self.config, 'rstdp_w_max_projection', None)
@@ -721,14 +804,6 @@ class SNNController:
                 self._weight_values.clamp(min=0.0, max=_wmax),
                 self._weight_values.clamp(min=-_wmax, max=0.0)
             )
-
-        if getattr(self, '_synaptic_scaling', False):
-            self._apply_synaptic_scaling()
-
-        self._eligibility *= getattr(self.config, 'eligibility_consume', 0.3)
-
-        # Update weight representation — mark dirty, rebuild lazily in next forward()
-        self._dense_weights_dirty = True
 
     def _apply_synaptic_scaling(self):
         """Multiplicative synaptic scaling on one projection (11.10.2026, #318).
@@ -866,11 +941,11 @@ class SNNController:
         self._thresholds = self._thresholds + adaptation
         self._thresholds = self._thresholds.clamp(min=0.3, max=3.0)
 
-        # Selbstauskunft des Reglers (25.07.2026). Der gemessene Schwellenanstieg
-        # in der Anfangsphase eines Laufes ist rund 6x schneller, als adaptation =
-        # 0.01 * rate_error zulaesst (max 0.0095 pro Intervall, und das nur bei
-        # Feuerrate 1.0). Die Plateauphase passt dagegen exakt zur Regel. Statt das
-        # weiter zu erschliessen: aufzeichnen, was hier tatsaechlich angewandt wird.
+        # What the controller reports of itself (25.07.2026). The measured rise of the
+        # thresholds at the start of a run is about 6x faster than adaptation =
+        # 0.01 * rate_error allows (at most 0.0095 per interval, and that only at a
+        # firing rate of 1.0). The plateau fits the rule exactly. Instead of
+        # guessing further: record what is really applied here.
         self._last_rate_err_mean = float(rate_error.mean())
         self._last_rate_err_max = float(rate_error.max())
         self._last_adapt_mean = float(adaptation.mean())
@@ -919,7 +994,7 @@ class SNNController:
 
     def synaptogenesis_step(self):
         """Synaptogenesis: grow new synapses, prune unused ones."""
-        if self._weight_values is None:
+        if self._weight_values is None or self._weights_frozen:
             return
 
         changed = False
@@ -976,7 +1051,7 @@ class SNNController:
     def get_health(self) -> Dict:
         """Cheap scalar health snapshot of the substrate. Read-only, no side effects.
 
-        Added 2026-07-25 (Logbuch #214). Firing rates were computed nowhere in the
+        Added 2026-07-25 (Logbook #214). Firing rates were computed nowhere in the
         training loop and logged nowhere at all -- so a network in which 30-74 %% of
         the neurons were silent stayed invisible across every run. R-STDP needs
         coincidence and coincidence needs spikes; without this the substrate's
@@ -996,11 +1071,11 @@ class SNNController:
                     'snn_rate_window': 0}
         rates = self._spike_count_window / float(w)
         n = rates.numel()
-        # Quantile statt nur Median: die Schwellen bilden wenige diskrete Cluster
-        # (gemessen 25.07.: 4 Werte auf 535 Neuronen). Ein Median ueber eine solche
-        # Verteilung SPRINGT, sobald ein Cluster die 50-%-Marke passiert -- er
-        # verfolgt keine Population. Wer nur den Median loggt, liest Cluster-
-        # Wechsel als Schwellenanstieg. Die Spannweite macht das unterscheidbar.
+        # Quantiles instead of the median alone: the thresholds form a few discrete clusters
+        # (measured 25.07.: 4 values on 535 neurons). A median over such a
+        # distribution JUMPS as soon as a cluster passes the 50 % mark -- it
+        # does not follow a population. Logging only the median reads changes of
+        # cluster as a rise of the threshold. The range makes the two distinguishable.
         thr = self._thresholds
         q = torch.quantile(thr.float(),
                            torch.tensor([0.1, 0.5, 0.9], device=thr.device))
@@ -1014,7 +1089,7 @@ class SNNController:
             'snn_thr_p90': float(q[2]),
             'snn_thr_uniq': int(torch.unique(thr).numel()),
             'snn_rate_window': int(w),
-            # Selbstauskunft des Reglers -- siehe _homeostatic_update
+            # What the regulator reports about itself, see _homeostatic_update
             'snn_homeo_n': int(getattr(self, '_homeo_updates', 0)),
             'snn_err_mean': float(getattr(self, '_last_rate_err_mean', 0.0)),
             'snn_err_max': float(getattr(self, '_last_rate_err_max', 0.0)),
@@ -1024,7 +1099,7 @@ class SNNController:
             'snn_reward_ema': float(getattr(self, '_reward_ema', 0.0)),
             'snn_modulator': float(getattr(self, '_last_modulator', 0.0)),
             'snn_baseline_on': int(bool(getattr(self.config, 'reward_baseline', False))),
-            # Welcher Zweig formt das Lernen? (siehe apply_rstdp)
+            # which branch shapes the learning? (see apply_rstdp)
             'snn_rstdp_calls': int(getattr(self, '_rstdp_calls', 0)),
             'snn_pe_branch_hits': int(getattr(self, '_pe_branch_hits', 0)),
             'snn_pe_in': float(getattr(self, '_last_pe', 0.0)),

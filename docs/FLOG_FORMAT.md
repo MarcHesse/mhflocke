@@ -1,9 +1,13 @@
 # FLOG Binary Format — Structure Documentation
 
-**MH-FLOCKE Level 15 v0.8.2**
-**Document Version:** 1.4 — August 2, 2026
+**MH-FLOCKE Level 15 v0.8.4**
+**Document Version:** 1.5 — December 28, 2026
 
 Changelog:
+- 1.5 (December 2026, v0.8.4): FRAME_TRAINING gains the state of every Purkinje and DCN cell
+  (`cb_*`), the number of incoming synapses per population, checksums of the weights and two
+  error counters. FRAME_CREATURE gains the fields of the new switches (course zone, avoidance,
+  centres, needs and sleep); they are present only when the switch is on. No format change.
 - 1.4 (August 2026, v0.8.2): Substrate telemetry added to FRAME_TRAINING
   (`snn_*` group, §4.2). Firing rates, threshold quantiles, homeostasis counts,
   prediction error, adaptation, and the split of the learning signal into its
@@ -113,6 +117,35 @@ Recorded every 10 simulation steps. Contains full MuJoCo state.
 | com             | [f, f, f]    | Center of mass [x, y, z]                     |
 | dist_to_light   | float        | Distance to light body (m), -1 if no light (v0.5.x) |
 | intent_yaw_rate | float        | Current motor steering command (v0.5.x) |
+
+**Fields of switches (v0.8.4), present only when the switch is on:**
+
+| Key | Type | Switch | Description |
+|-----|------|--------|-------------|
+| heading_reward | float | `--heading-reward` | Reward for keeping the goal heading |
+| cb_course_steer | float | `--cb-course` | Steering command of the cerebellar course zone |
+| cb_course_err | float | `--cb-course` | Error signal of the course zone |
+| course_command | float | `--cb-course` | Deliberate steering, without the share of the course zone |
+| course_hold | int | `--cb-course` | 1 while the zone pauses (fallen, walking backwards, turning on the spot) |
+| course_integral | float | `--course-integral` | Steering command of the plain integral controller |
+| avoid_steer | float | `--obstacle-course` | Steering command of the avoidance zone, or of the fixed rule |
+| avoid_reflex | float | `--obstacle-course` | Steering command of the emergency reflex |
+| avoid_trial | int | `--obstacle-course` | Number of the approach |
+| centre_action | string | `--centres on` | `walk`, `turn`, `back` or `stay` |
+| centre_target | string | `--centres on` | Name of the chosen target, empty if none |
+| centre_fear | float | `--centres on` | What a close echo means to it, 0 to 1, learned |
+| centre_pains | int | `--centres on` | Painful events so far (effort without effect, contact) |
+| centre_map | [float × 36] | `--centres on` | Target map, one value per 10 degrees of heading |
+| centre_visit | int | `--centres-memory` | 1 while the target is a remembered or planned place |
+| centre_surprise | string | `--centres-memory` | Last surprise, shown for 8 s |
+| centre_surprises | int | `--centres-memory` | Number of surprises so far |
+| centre_favourite | string | `--centres-memory` | Kind of thing it likes best so far |
+| centre_known | int | `--centres-memory` | Number of things it knows |
+| centre_lost | int | `--centres-memory` | 1 while it has a loaded map but does not know where it is |
+| auto_phase | string | `--wire needs,sleep` | Phase of the rhythm, e.g. `wake`, `drowsy`, `sleep` |
+| auto_goal | string | `--wire needs,sleep` | Current goal, empty if none |
+| auto_sleeps | int | `--wire needs,sleep` | Number of sleeps so far |
+| need_{name} | float | `--wire needs,sleep` | Needs that build up over time: curiosity, boredom, knowledge, order, fatigue |
 
 **qpos layout (26 values):**
 - `[0:3]` — root position (x, y, z)
@@ -344,6 +377,39 @@ logged alongside them. If the window is empty, only `snn_rate_mean`,
 | n_motor_hidden   | int    | Motor hidden (motorcortex) count           |
 | n_total          | int    | Total neuron count                         |
 
+**Cerebellum, state per cell (v0.8.4):**
+
+One entry per Purkinje or DCN cell, copied from the cells, nothing recomputed.
+
+| Key                      | Type    | Description                                   |
+|--------------------------|---------|-----------------------------------------------|
+| cb_pkc_soma              | [float] | Potential of the soma                         |
+| cb_pkc_apical            | [float] | Apical compartment (parallel-fibre drive)     |
+| cb_pkc_basal             | [float] | Basal compartment (climbing-fibre drive)      |
+| cb_pkc_calcium           | [float] | Calcium                                       |
+| cb_pkc_threshold         | float   | Threshold of a simple spike                   |
+| cb_pkc_complex_threshold | float   | Threshold of a complex spike                  |
+| cb_pkc_simple_count      | [int]   | Simple spikes since the previous record       |
+| cb_pkc_complex_count     | [int]   | Complex spikes since the previous record      |
+| cb_steps_since_record    | int     | Control steps these counts cover              |
+| cb_cf                    | [float] | Climbing-fibre input in the last step         |
+| cb_pf                    | [float] | Parallel-fibre input in the last step         |
+| cb_dcn                   | [float] | Output of the deep cerebellar nuclei          |
+| cb_rebound               | [float] | Rebound burst of the nuclei                   |
+| cb_corrections           | [float] | Correction per joint                          |
+| cb_output_mode           | string  | `legacy` or `pf` (`--cb-output`)              |
+
+**Integrity (v0.8.4):**
+
+| Key                 | Type   | Description                                             |
+|---------------------|--------|---------------------------------------------------------|
+| pop_synapses_in     | dict   | Incoming SNN synapses per population of the raster      |
+| weights_frozen      | int    | 1 while `--freeze-weights` holds the connections        |
+| snn_weights_crc     | int    | CRC32 over the synapses and weights of the SNN          |
+| cb_weights_crc      | int    | CRC32 over everything the cerebellum learns             |
+| flog_raster_errors  | int    | Failed raster records, present only after a failure     |
+| flog_creature_errors| int    | Failed body frames, present only after a failure        |
+
 **Mogli Oscillator (v0.5.0, --neural-cpg only):**
 
 Per-leg keys prefixed `mogli_` from `MogliCPG.get_stats()`:
@@ -466,6 +532,9 @@ Behavior states selected during training by the drive-based BehaviorPlanner:
 | chase            | High-speed pursuit toward target            |
 | alert            | Stationary, heightened sensory attention     |
 | play             | Exploratory interaction with objects         |
+| investigate      | Standing close to a thing (`--centres on`)   |
+| retreat          | Walking backwards (`--centres on`)           |
+| rest             | Asleep (`--wire sleep`)                      |
 
 ---
 

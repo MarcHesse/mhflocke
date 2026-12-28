@@ -1,26 +1,28 @@
 """
 LLM Instruction → Fitness Pipeline — Phase 10/12
 ====================================================
-Natürlichsprachliche Anweisung → parametrische Fitness-Funktion.
+Instruction in natural language -> parametric fitness function.
 
 "Lerne laufen" → velocity + upright + energy_efficiency Fitness
-"Hebe den Ball hoch" → approach + contact + lift Fitness
+"Lift the ball" -> approach + contact + lift fitness
 
-Nutzt den bestehenden LLM-Adapter für Parsing.
-Fallback: Regelbasiertes Keyword-Matching wenn kein LLM verfügbar.
+Uses the LLM adapter for parsing.
+Fallback without an LLM: matching of keywords by rules (German and English).
 
-Migriert von: src/evolution/instruction_parser.py (Phase 10-14)
-Neues Zuhause: src/bridge/ (Phase 12: LLM-Bridge)
+Moved from: src/evolution/instruction_parser.py (Phase 10-14)
+New place: src/bridge/ (Phase 12: LLM-Bridge)
 
 Usage:
     from src.bridge.instruction_parser import InstructionParser, FitnessBuilder
     parser = InstructionParser()
-    spec = parser.parse("lerne schnell zu laufen")
+    spec = parser.parse("learn to run fast")
     fitness_fn = FitnessBuilder.from_spec(spec)
     # fitness_fn(creature) → float
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
+#   0.1.1 (23.12.2026): FitnessBuilder refuses unknown component types and no longer
+#   leaves a failing component out of the sum (Logbook #394, #395).
 __logbook__ = 144
 
 import json
@@ -36,7 +38,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class FitnessComponent:
-    """Ein Baustein der Fitness-Funktion."""
+    """One component of the fitness function."""
     component_type: str       # 'velocity', 'upright', 'approach', 'contact', 'lift', etc.
     weight: float = 1.0
     target: Optional[str] = None   # Ziel-Objekt (z.B. 'ball')
@@ -56,7 +58,7 @@ class WorldObject:
 
 @dataclass
 class InstructionSpec:
-    """Vollständige Spezifikation aus einer Instruktion."""
+    """Complete specification from one instruction."""
     instruction: str = ''
     creature_template: str = 'biped'
     objects: List[WorldObject] = field(default_factory=list)
@@ -219,7 +221,7 @@ class KeywordParser:
                 if c.weight > seen[key].weight:
                     seen[key].weight = c.weight
 
-        template = 'synpaw'  # Default für MH-FLOCKE
+        template = 'synpaw'  # default for MH-FLOCKE
         if re.search(r'(wurm|worm|schlan|snake)', instruction_lower):
             template = 'worm'
         elif re.search(r'(zwei.?bein|biped|two.?leg)', instruction_lower):
@@ -269,8 +271,8 @@ Antworte NUR mit validem JSON:
 
 class InstructionParser:
     """
-    Übersetzt natürliche Sprache → InstructionSpec.
-    Versucht erst LLM, fällt auf KeywordParser zurück.
+    Translates natural language -> InstructionSpec.
+    Tries the LLM first, falls back to the KeywordParser.
     """
 
     def __init__(self, llm_adapter=None):
@@ -322,23 +324,25 @@ class InstructionParser:
 
 
 # ================================================================
-# FITNESS BUILDER — Erzeugt callable Fitness-Funktion
+# FITNESS BUILDER — makes a callable fitness function
 # ================================================================
 
 class FitnessBuilder:
-    """Baut aufrufbare Fitness-Funktion aus InstructionSpec."""
+    """Builds a callable fitness function from an InstructionSpec."""
 
     @staticmethod
     def from_spec(spec: InstructionSpec) -> Callable:
         """
-        Erstellt Fitness-Funktion aus Spec.
+        Builds the fitness function of a specification.
         Returns: fn(creature, total_steps) → float
         """
-        components = []
-        for fc in spec.fitness_components:
-            fn = COMPONENT_REGISTRY.get(fc.component_type)
-            if fn is not None:
-                components.append((fn, fc.weight, fc.params or {}))
+        unknown = [fc.component_type for fc in spec.fitness_components
+                   if fc.component_type not in COMPONENT_REGISTRY]
+        if unknown:
+            raise ValueError(f'unknown fitness component(s) {unknown}; '
+                             f'available: {sorted(COMPONENT_REGISTRY)}')
+        components = [(COMPONENT_REGISTRY[fc.component_type], fc.weight, fc.params or {})
+                      for fc in spec.fitness_components]
 
         if not components:
             components = [
@@ -349,11 +353,7 @@ class FitnessBuilder:
         def fitness_fn(creature, total_steps: int = 2000) -> float:
             total = 0.0
             for fn, weight, params in components:
-                try:
-                    val = fn(creature, total_steps=total_steps, **params)
-                    total += weight * val
-                except Exception:
-                    pass
+                total += weight * fn(creature, total_steps=total_steps, **params)
             return max(0.0, total)
 
         return fitness_fn
@@ -367,7 +367,7 @@ class FitnessBuilder:
 
     @staticmethod
     def describe(spec: InstructionSpec) -> str:
-        """Menschenlesbare Beschreibung der Fitness."""
+        """Description of the fitness for people."""
         parts = []
         for fc in spec.fitness_components:
             target_str = f" → {fc.target}" if fc.target else ""

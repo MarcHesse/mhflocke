@@ -584,7 +584,7 @@ def run_gait_loop(bot, gait_name: str, duration: float, keep_balance: bool,
         cpg._maturation = 1.0
         print(f"  CPG: OpenCatController (direct mode)")
 
-    # Yaw PID state  (Kp/Ki from CLAUDE.md Bridge values)
+    # Yaw PID state  (Kp/Ki are the measured bridge values)
     KP = 0.05
     KI = 0.005
     yaw_ref = None       # set on first IMU sample

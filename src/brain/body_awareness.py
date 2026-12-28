@@ -34,7 +34,7 @@ Ref: Maravita & Iriki 2004 — body schema plasticity
 Author: MH-FLOCKE Level 15 v0.7.0
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __logbook__ = 103
 
 import numpy as np
@@ -83,6 +83,7 @@ class BodyAwareness:
     """
 
     VERSION = BODY_AWARENESS_VERSION
+    asked = 0.001      # a joint whose command moves less than this (std) says nothing about its leg
 
     def __init__(self, joints_per_leg: int = 3, n_legs: int = 4,
                  buffer_size: int = 200,
@@ -230,7 +231,10 @@ class BodyAwareness:
                     cmd_signal = cmd_joints[:, j_idx]
                     pos_signal = positions[:, j_idx]
                     # Only correlate if both have variance
-                    if np.std(cmd_signal) > 0.001 and np.std(pos_signal) > 0.001:
+                    if np.std(cmd_signal) > self.asked and (np.std(pos_signal) > 0.001 or self.asked > 0.001):
+                        if np.std(pos_signal) <= 0.001:      # asked to move and does not
+                            correlations.append(0.0)
+                            continue
                         r = float(np.corrcoef(cmd_signal, pos_signal)[0, 1])
                         if not np.isnan(r):
                             correlations.append(abs(r))  # abs: anti-correlation also means responsive

@@ -4,7 +4,7 @@ MH-FLOCKE — Synaptogenesis v0.4.1
 Activity-dependent synapse formation with astrocyte gating.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.3"
 __logbook__ = 105
 
 import torch
@@ -17,7 +17,7 @@ from src.brain.snn_controller import SNNController
 
 @dataclass
 class SynaptogenesisConfig:
-    """Konfiguration für SNN ↔ Graph Brücke."""
+    """Configuration of the bridge between SNN and graph."""
     consolidation_threshold: int = 5
     similarity_threshold: float = 0.7
     max_concepts: int = 1000
@@ -30,10 +30,10 @@ class SynaptogenesisConfig:
 
 class ConceptGraph:
     """
-    Symbolischer Konzept-Graph (leichtgewichtig, standalone).
+    Symbolic concept graph (lightweight, standalone).
 
-    Knoten: Konzepte mit Pattern, Valence, Properties
-    Kanten: Relationen zwischen Konzepten
+    Nodes: concepts with pattern, valence, properties
+    Edges: relations between concepts
     """
 
     def __init__(self, max_concepts: int = 1000):
@@ -45,7 +45,7 @@ class ConceptGraph:
     def add_concept(self, label: str, pattern: torch.Tensor,
                     valence: float = 0.0,
                     properties: Optional[Dict] = None) -> int:
-        """Fügt Konzept hinzu. Returns concept_id."""
+        """Adds a concept. Returns concept_id."""
         if len(self._concepts) >= self.max_concepts:
             # Remove oldest, least activated
             min_id = min(self._concepts, key=lambda k: self._concepts[k]['activation_count'])
@@ -66,13 +66,13 @@ class ConceptGraph:
 
     def add_relation(self, source_id: int, target_id: int,
                      relation_type: str, weight: float = 1.0):
-        """Fügt Relation hinzu."""
+        """Adds a relation."""
         if source_id in self._concepts and target_id in self._concepts:
             self._relations.append((source_id, target_id, relation_type, weight))
 
     def find_similar(self, pattern: torch.Tensor,
                      top_k: int = 5) -> List[Tuple[int, float]]:
-        """Findet ähnlichste Konzepte (Kosinus-Ähnlichkeit)."""
+        """Finds the most similar concepts (cosine similarity)."""
         if not self._concepts:
             return []
 
@@ -97,7 +97,7 @@ class ConceptGraph:
         return similarities[:top_k]
 
     def get_concept(self, concept_id: int) -> Optional[Dict]:
-        """Gibt Konzept-Details zurück."""
+        """Returns the details of a concept."""
         c = self._concepts.get(concept_id)
         if c is None:
             return None
@@ -115,7 +115,7 @@ class ConceptGraph:
 
     def update_concept(self, concept_id: int, properties: Dict = None,
                        valence_delta: float = 0.0):
-        """Aktualisiert ein Konzept."""
+        """Updates a concept."""
         if concept_id not in self._concepts:
             return
         c = self._concepts[concept_id]
@@ -170,7 +170,7 @@ class ConceptGraph:
 
 
 class PatternExtractor:
-    """Extrahiert komprimierte Patterns aus SNN-Aktivität."""
+    """Extracts compressed patterns from SNN activity."""
 
     def __init__(self, n_neurons: int, pattern_dimensions: int = 64,
                  device: str = 'cpu'):
@@ -187,8 +187,8 @@ class PatternExtractor:
 
     def extract(self, spike_window: torch.Tensor) -> torch.Tensor:
         """
-        Extrahiert Pattern aus Spike-Fenster [timesteps, n_neurons].
-        Returns: [pattern_dimensions] normalisiert.
+        Extracts the pattern from a window of spikes [timesteps, n_neurons].
+        Returns: [pattern_dimensions], normalised.
         """
         # Mean firing rate per neuron
         rates = spike_window.float().mean(dim=0)  # [n_neurons]
@@ -200,7 +200,7 @@ class PatternExtractor:
         # Projizieren
         pattern = self._projection @ rates_trimmed
 
-        # Normalisieren
+        # normalise
         norm = torch.norm(pattern)
         if norm > 1e-8:
             pattern = pattern / norm
@@ -209,7 +209,7 @@ class PatternExtractor:
 
     def similarity(self, pattern_a: torch.Tensor,
                    pattern_b: torch.Tensor) -> float:
-        """Kosinus-Ähnlichkeit."""
+        """Cosine similarity."""
         a = pattern_a.flatten().float()
         b = pattern_b.flatten().float()
         min_len = min(len(a), len(b))
@@ -222,15 +222,15 @@ class PatternExtractor:
 
 
 class ExperienceBuffer:
-    """Puffer für ungefilterte Erfahrungen."""
+    """Buffer for unfiltered experiences."""
 
-    def __init__(self, max_size: int = 500):  # Was 5000 — O(N×K) clustering is too expensive
+    def __init__(self, max_size: int = 500):  # was 5000 -- O(N×K) clustering is too expensive
         self.max_size = max_size
         self._buffer = deque(maxlen=max_size)
 
     def record(self, pattern: torch.Tensor, context: Dict,
                valence: float):
-        """Speichert Erfahrung."""
+        """Stores an experience."""
         self._buffer.append({
             'pattern': pattern.detach().cpu().clone(),
             'context': context,
@@ -239,7 +239,7 @@ class ExperienceBuffer:
 
     def get_frequent_patterns(self, min_count: int = 3,
                                similarity_threshold: float = 0.7) -> List[Dict]:
-        """Findet häufig wiederkehrende Patterns durch Clustering."""
+        """Finds patterns that come back often, by clustering."""
         if len(self._buffer) < min_count:
             return []
 
@@ -314,10 +314,10 @@ class ExperienceBuffer:
 
 class Synaptogenesis:
     """
-    Hauptklasse: SNN ↔ Knowledge Graph Brücke.
+    Main class: bridge between SNN and knowledge graph.
 
-    1. consolidate(): Dream-Modus — SNN-Erfahrungen → Graph-Konzepte
-    2. retrieve(): Echtzeit — Graph-Konzepte → SNN apikaler Kontext
+    1. consolidate(): dream mode, SNN experiences -> concepts of the graph
+    2. retrieve(): real time, concepts of the graph -> apical context of the SNN
     """
 
     def __init__(self, config: SynaptogenesisConfig,
@@ -337,21 +337,24 @@ class Synaptogenesis:
 
         # Spike window for pattern extraction
         self._spike_window = deque(maxlen=self.config.pattern_window * 2)
+        self.window_copies = False                     # --wire window
 
     def record_experience(self, context: Dict, valence: float):
-        """Zeichnet aktuelle SNN-Aktivität als Erfahrung auf."""
-        # Spike-Fenster → Pattern
+        """Records the current SNN activity as an experience."""
+        # window of spikes -> pattern
         if len(self._spike_window) >= 3:
             window = torch.stack(list(self._spike_window)[-self.config.pattern_window:])
             pattern = self.extractor.extract(window)
             self.buffer.record(pattern, context, valence)
 
     def observe_spikes(self, spikes: torch.Tensor):
-        """Fügt Spikes zum Beobachtungsfenster hinzu."""
-        self._spike_window.append(spikes.detach().cpu())
+        """Adds spikes to the observation window."""
+        spikes = spikes.detach().cpu()
+        # On the CPU this is still the network's own buffer: without a copy all entries show the newest spikes.
+        self._spike_window.append(spikes.clone() if self.window_copies else spikes)
 
     def consolidate(self) -> Dict:
-        """Konsolidierung: Erfahrungen → Konzepte."""
+        """Consolidation: experiences -> concepts."""
         frequent = self.buffer.get_frequent_patterns(
             min_count=self.config.consolidation_threshold,
             similarity_threshold=self.config.similarity_threshold,
@@ -377,14 +380,14 @@ class Synaptogenesis:
                 self.graph.update_concept(cid, properties=context, valence_delta=valence * 0.1)
                 n_updated += 1
             else:
-                # Neues Konzept
+                # new concept
                 label = context.get('object_type', context.get('event', 'unknown'))
                 if isinstance(label, list):
                     label = str(label[0]) if label else 'unknown'
                 cid = self.graph.add_concept(str(label), pattern, valence, context)
                 n_new += 1
 
-                # Relationen zu ähnlichen Konzepten
+                # relations to similar concepts
                 for other_id, sim in self.graph.find_similar(pattern, top_k=3):
                     if other_id != cid and sim > 0.3:
                         self.graph.add_relation(cid, other_id, 'similar', float(sim))
@@ -397,6 +400,8 @@ class Synaptogenesis:
             'graph_size': self.graph.size(),
         }
 
+    completes = False                  # --wire concepts
+
     def retrieve(self, current_context: Dict = None) -> torch.Tensor:
         """Abruf: Kontext → Apikaler Modulations-Vektor."""
         n = self.snn.config.n_neurons
@@ -405,17 +410,17 @@ class Synaptogenesis:
         if len(self._spike_window) < 3:
             return apical
 
-        # Aktuelles Pattern
+        # present pattern
         window = torch.stack(list(self._spike_window)[-min(20, len(self._spike_window)):])
         current_pattern = self.extractor.extract(window)
 
-        # Ähnliche Konzepte finden
+        # find similar concepts
         similar = self.graph.find_similar(current_pattern, top_k=self.config.retrieval_top_k)
 
         if not similar:
             return apical
 
-        # Konzept-Patterns als apikalen Kontext mischen
+        # mix the concept patterns into the apical context
         for cid, sim in similar:
             concept = self.graph._concepts.get(cid)
             if concept is None:
@@ -424,19 +429,23 @@ class Synaptogenesis:
             c_pattern = concept['pattern'].to(self.config.device)
             valence = concept['valence']
 
-            # Expandiere Pattern zu Neuronen-Dimension
+            # expand the pattern to the number of neurons
             strength = self.config.retrieval_strength * sim
-            n_fill = min(len(c_pattern), n)
-            apical[:n_fill] += c_pattern[:n_fill] * strength * (1.0 + valence)
+            if self.completes:             # back to the cells the picture came from, the strongest at full strength
+                cells = (self.extractor._projection.T @ c_pattern).clamp(min=0)
+                apical[:len(cells)] += cells / cells.max().clamp(min=1e-9) * strength * (1.0 + valence)
+            else:
+                n_fill = min(len(c_pattern), n)
+                apical[:n_fill] += c_pattern[:n_fill] * strength * (1.0 + valence)
 
-            # Aktivierungszähler erhöhen
+            # count the activation
             concept['activation_count'] += 1
 
         return apical
 
     def categorize_object(self, object_type: str,
                            interaction_history: List[Dict]) -> Dict:
-        """Kategorisiert Objekt basierend auf Interaktions-Historie."""
+        """Puts an object into a category from the history of interactions."""
         properties = {}
 
         for interaction in interaction_history:

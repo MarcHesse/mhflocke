@@ -31,7 +31,12 @@ Conversion chain:
 Reference: OpenCatEsp32/src/OpenCat.h, InstinctBittleESP.h
 """
 
-__version__ = "2.1"      # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "2.4"      # module version (MAJOR.MINOR; MAJOR = contract change)
+#   2.4 (27.12.2026): stride length per leg, set by directed learning (Logbook #451); None = unchanged
+#   2.3 (24.12.2026): 'stride' uses the turning tables for gaits that do not walk
+#   forward: backwards (bk) and on the spot (vt) (Logbook #428).
+#   2.2 (23.12.2026): steering_mode 'stride' -- unequal stride length left and right
+#   (Logbook #421). The other modes are unchanged.
 #   2.1 (10.10.2026): knee rest angle -55 -> -80, stand knee 85 -> 110 deg.
 #   Matches the measured stand height of a real Bittle X in kbalance.
 __logbook__ = 65         # mh-logbuch module entry
@@ -192,6 +197,13 @@ def _mirror_angles16(a: list) -> list:
     return m
 
 
+# steering_mode 'stride': which side each actuator belongs to (+1 right, -1 left), and the
+# largest command. At 0.8 the robot fell in the measurement (#421), up to 0.6 it did not.
+STRIDE_SIDE = np.array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0])
+STRIDE_LIMIT = 0.6
+NOT_FORWARD = ('bk', 'vt')             # gaits that back up or step on the spot
+
+
 class Mode(Enum):
     """Controller operating mode."""
     IDLE = auto()      # holding current position
@@ -257,10 +269,18 @@ class OpenCatController:
                 'gait_blend' -- blend the stride toward OpenCat's own turning table
                                 (trF -> trL, mirrored for right).  Measured at
                                 7.41 deg/s.  Opt in explicitly.
+                'stride'     -- longer strides on the outside of the curve: shoulder and
+                                knee swing around their cycle mean, scaled by 1 + s on the
+                                right and 1 - s on the left, |s| <= 0.6.  Measured (#421):
+                                27 deg/s per unit, linear, both directions alike.  Forward
+                                gaits only: walking backwards would turn the other way.
+                                Not tried on the real Bittle.
         """
-        if steering_mode not in ('offset', 'gait_blend'):
-            raise ValueError(f"steering_mode must be 'offset' or 'gait_blend', got {steering_mode!r}")
+        if steering_mode not in ('offset', 'gait_blend', 'stride'):
+            raise ValueError("steering_mode must be 'offset', 'gait_blend' or 'stride', "
+                             f"got {steering_mode!r}")
         self._steering_mode = steering_mode
+        self._leg_amplitude_scale = None        # --wire limbs: list FL, FR, RL, RR
         self._mode = Mode.IDLE
         self._current_ctrl = STAND_CTRL.copy()
 
@@ -634,7 +654,8 @@ class OpenCatController:
         #
         #   HW note: these tables come from the OpenCat firmware and run on the real
         #   Bittle.  A hand-rolled amplitude modulation would not.
-        if self._steering_mode == 'gait_blend':
+        stride = self._steering_mode == 'stride' and not self._gait_name.startswith(NOT_FORWARD)
+        if self._steering_mode == 'gait_blend' or (self._steering_mode == 'stride' and not stride):
             self._last_steer_delta = np.zeros_like(STAND_CTRL)
             mag = min(1.0, abs(self._steering))
             if mag > 0.01:
@@ -649,6 +670,19 @@ class OpenCatController:
                     # straight stride: (turn - straight) * mag.
                     self._last_steer_delta = (t_ctrl - ctrl) * mag
                     ctrl = ctrl * (1.0 - mag) + t_ctrl * mag
+
+        # 'stride': the whole swing of a leg, shoulder and knee, gets longer or shorter
+        # around its cycle mean.  The mean stays, so the posture does not change.
+        if stride:
+            s = max(-STRIDE_LIMIT, min(STRIDE_LIMIT, self._steering))
+            swing = ctrl - self._gait_frames.mean(axis=0)
+            self._last_steer_delta = swing * STRIDE_SIDE * s
+            ctrl = ctrl + self._last_steer_delta
+
+        if self._leg_amplitude_scale is not None:            # FL, FR, RL, RR: longer or shorter strides of one leg
+            by_leg = np.repeat([self._leg_amplitude_scale[i] for i in (1, 0, 3, 2)], 2)
+            middle = self._gait_frames.mean(axis=0)
+            ctrl = middle + (ctrl - middle) * by_leg
 
         # Apply amplitude scaling around STAND_CTRL
         if self._amp_scale != 1.0 or self._maturation < 1.0:

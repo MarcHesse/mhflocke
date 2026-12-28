@@ -78,7 +78,8 @@ simulator's 500 Hz with 10 substeps. Anything time-dependent must be expressed
 in seconds of body time, and SNN dynamics per body second are not comparable.
 """
 
-__version__ = "0.4.0"     # module version (MAJOR.MINOR.PATCH)
+__version__ = "0.5.0"     # module version (MAJOR.MINOR.PATCH)
+#   0.5.0 (24.12.2026): add_range_channels(), optional ultrasonic input (Logbook #432).
 __logbook__ = 321
 __status__  = "neu"
 
@@ -195,6 +196,21 @@ def encode_onoff_bittle(snn, joints_rad: Sequence[float],
         if hid_pop is not None:
             snn_input[hid_pop] += tonic
     return snn_input
+
+
+RANGE_CENTRES_M = (0.15, 0.30, 0.60, 1.20)
+RANGE_WIDTH = 0.5              # standard deviation in natural-log units
+
+
+def add_range_channels(snn_input: torch.Tensor, distance_m: float, first: int) -> None:
+    """Ultrasonic distance on four neurons, each tuned to one distance (#432). In place.
+
+    Range tuning on a logarithmic axis, as in the delay-tuned neurons of echolocating bats.
+    Nothing in range (4 m) leaves all four silent.
+    """
+    x = math.log(max(0.02, float(distance_m)))
+    for k, c in enumerate(RANGE_CENTRES_M):
+        snn_input[first + k] = math.exp(-(x - math.log(c)) ** 2 / (2.0 * RANGE_WIDTH ** 2))
 
 
 def decode_push_pull(spike_counts: torch.Tensor, n_per_joint: int,

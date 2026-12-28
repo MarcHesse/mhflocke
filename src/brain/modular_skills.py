@@ -4,7 +4,7 @@ MH-FLOCKE — Modular Skills v0.4.1
 Skill registry with EWC protection for learned behaviors.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __logbook__ = 118
 
 import torch
@@ -17,13 +17,13 @@ import copy
 
 @dataclass
 class Skill:
-    """Ein gelerntes Fähigkeits-Modul."""
+    """A learned skill module."""
     
     name: str
     description: str = ''
     
     # Weight changes relative to base state
-    weight_deltas: Optional[torch.Tensor] = None  # Sparse: nur geänderte Gewichte
+    weight_deltas: Optional[torch.Tensor] = None  # sparse: only the changed weights
     threshold_deltas: Optional[torch.Tensor] = None
     
     # Fisher Information Matrix (for EWC protection)
@@ -37,7 +37,7 @@ class Skill:
     concept_ids: List[int] = field(default_factory=list)
     
     # Metadaten
-    base_skills: List[str] = field(default_factory=list)  # Aufgebaut auf welchen Skills
+    base_skills: List[str] = field(default_factory=list)  # skills that this one builds on
     frozen: bool = False
     active: bool = True
     created_at: str = ''
@@ -52,13 +52,13 @@ class Skill:
 
 class SkillRegistry:
     """
-    Verwaltet modulare Skills für ein CognitiveBrain.
+    Manages modular skills of a CognitiveBrain.
     
     Kernfunktionen:
-    - begin_skill(): Startet Aufzeichnung eines neuen Skills
-    - freeze_skill(): Friert Skill ein, berechnet Importance
-    - activate/deactivate(): Skills an/ausschalten
-    - compose(): Kombiniert aktive Skills zu effektiven Gewichten
+    - begin_skill(): starts recording a new skill
+    - freeze_skill(): freezes a skill, computes its importance
+    - activate/deactivate(): switches skills on and off
+    - compose(): combines the active skills into effective weights
     - protect(): EWC-basierter Schutz eingefrorener Skills beim Training
     """
     
@@ -69,6 +69,8 @@ class SkillRegistry:
         self._baseline_weights: Optional[torch.Tensor] = None
         self._baseline_thresholds: Optional[torch.Tensor] = None
         self._training_step_count: int = 0
+        self.held: Dict[str, tuple] = {}         # --wire skills: name -> (synapse keys, weights, importance)
+        self._held_at = None                     # the same, in the order of the present synapses
         
         # EWC lambda — protection strength of frozen skills
         self.ewc_lambda: float = 1000.0
@@ -76,19 +78,19 @@ class SkillRegistry:
     def begin_skill(self, name: str, description: str = '',
                     base_skills: Optional[List[str]] = None):
         """
-        Startet Aufzeichnung eines neuen Skills.
+        Starts recording a new skill.
         
-        Speichert aktuellen Gewichtszustand als Baseline.
-        Alle Gewichtsänderungen ab jetzt gehören zu diesem Skill.
+        Stores the current weights as the baseline.
+        All changes of weights from now on belong to this skill.
         
         Args:
             name: Eindeutiger Skill-Name
-            description: Was dieser Skill kann
-            base_skills: Auf welchen eingefrorenen Skills aufgebaut wird
+            description: what this skill can do
+            base_skills: frozen skills that this one builds on
         """
         if name in self.skills and self.skills[name].frozen:
-            raise ValueError(f"Skill '{name}' ist bereits eingefroren. "
-                           f"Nutze einen anderen Namen.")
+            raise ValueError(f"Skill '{name}' is frozen already. "
+                           f"Use another name.")
         
         # Baseline speichern
         self._baseline_weights = self.snn._weight_values.clone()
@@ -122,26 +124,26 @@ class SkillRegistry:
                      metric_value: float = 0.0,
                      metric_name: str = 'distance'):
         """
-        Friert einen Skill ein.
+        Freezes a skill.
         
-        1. Berechnet Weight-Deltas (aktuelle Gewichte - Baseline)
-        2. Berechnet Fisher Information (Importance) via Eligibility Traces
-        3. Markiert Skill als frozen
+        1. Computes the weight deltas (current weights - baseline)
+        2. Computes the Fisher information (importance) from the eligibility traces
+        3. Marks the skill as frozen
         
         Args:
-            name: Skill-Name (default: aktueller Skill)
-            metric_value: Erreichte Leistung
-            metric_name: Name der Metrik
+            name: name of the skill (default: the current one)
+            metric_value: performance reached
+            metric_name: name of the metric
         """
         name = name or self._current_skill
         if name is None:
-            raise ValueError("Kein aktiver Skill zum Einfrieren")
+            raise ValueError("No active skill to freeze")
         if name not in self.skills:
             raise ValueError(f"Skill '{name}' nicht gefunden")
         
         skill = self.skills[name]
         if skill.frozen:
-            print(f"  ⚠ Skill '{name}' ist bereits eingefroren")
+            print(f"  ⚠ Skill '{name}' is frozen already")
             return
         
         # 1. Weight-Deltas berechnen
@@ -153,7 +155,7 @@ class SkillRegistry:
                 new_size = current_w.shape[0]
                 old_size = baseline_w.shape[0]
                 if new_size > old_size:
-                    # Neue Synapsen: Baseline mit 0 padden (Delta = aktueller Wert)
+                    # new synapses: pad the baseline with 0 (delta = current value)
                     padded = torch.zeros(new_size, device=baseline_w.device)
                     padded[:old_size] = baseline_w
                     baseline_w = padded
@@ -179,10 +181,10 @@ class SkillRegistry:
             skill.weight_deltas = self.snn._weight_values.clone()
             skill.threshold_deltas = self.snn._thresholds.clone()
         
-        # 2. Importance via Eligibility Traces (EWC-Approximation)
-        # Gewichte die viel gelernt haben (hohe Eligibility) sind wichtiger
+        # 2. importance from the eligibility traces (EWC approximation)
+        # weights that learned a lot (high eligibility) are more important
         elig = self.snn._eligibility
-        # Eligibility muss gleiche Groesse wie weight_deltas haben
+        # eligibility needs the same size as weight_deltas
         if elig.shape[0] != skill.weight_deltas.shape[0]:
             target_size = skill.weight_deltas.shape[0]
             if elig.shape[0] < target_size:
@@ -193,7 +195,7 @@ class SkillRegistry:
                 skill.importance = elig[:target_size].abs().clone()
         else:
             skill.importance = elig.abs().clone()
-        # Normalisieren
+        # normalise
         imp_max = skill.importance.max()
         if imp_max > 0:
             skill.importance = skill.importance / imp_max
@@ -212,8 +214,8 @@ class SkillRegistry:
         
         n_changed = (skill.weight_deltas.abs() > 1e-6).sum().item()
         total = len(skill.weight_deltas)
-        print(f"  ❄️  Skill '{name}' eingefroren")
-        print(f"     {n_changed}/{total} Gewichte verändert "
+        print(f"  ❄️  Skill '{name}' frozen")
+        print(f"     {n_changed}/{total} weights changed "
               f"({100*n_changed/max(total,1):.1f}%)")
         print(f"     {metric_name}: {metric_value:.3f}")
         print(f"     Training: {skill.training_steps} Steps")
@@ -225,29 +227,29 @@ class SkillRegistry:
                 self.skills[name].active = True
     
     def deactivate(self, names: List[str]):
-        """Deaktiviert Skills (Gewichte werden nicht angewendet)."""
+        """Deactivates skills (their weights are not applied)."""
         for name in names:
             if name in self.skills:
                 self.skills[name].active = False
     
     def delete_skill(self, name: str):
-        """Löscht einen Skill komplett."""
+        """Deletes a skill completely."""
         if name in self.skills:
             was_active = self.skills[name].active
             del self.skills[name]
-            print(f"  🗑️  Skill '{name}' gelöscht")
+            print(f"  🗑️  Skill '{name}' deleted")
             if was_active:
-                print(f"     ⚠ War aktiv — compose() neu aufrufen!")
+                print(f"     ⚠ It was active: call compose() again!")
     
     def compose(self) -> torch.Tensor:
         """
-        Kombiniert alle aktiven, eingefrorenen Skills zu effektiven Gewichten.
+        Combines all active, frozen skills into effective weights.
         
         Reihenfolge: Baseline + Skill1_deltas + Skill2_deltas + ...
-        (additiv, mit Clipping)
+        (additive, with clipping)
         
         Returns:
-            Effektive Gewichte als Tensor
+            Effective weights as a tensor
         """
         if self._baseline_weights is None:
             return self.snn._weight_values
@@ -262,11 +264,11 @@ class SkillRegistry:
                 effective += skill.weight_deltas
                 applied.append(name)
         
-        # Aktueller (nicht-eingefrorener) Skill
+        # the current skill, not frozen
         if self._current_skill and self._current_skill in self.skills:
             current = self.skills[self._current_skill]
             if not current.frozen:
-                # Aktuelle Deltas = live Gewichte - Baseline
+                # current deltas = live weights - baseline
                 current_delta = self.snn._weight_values - self._baseline_weights
                 effective += current_delta
                 applied.append(f"{self._current_skill}(training)")
@@ -277,27 +279,27 @@ class SkillRegistry:
         return effective
     
     def apply_composed(self):
-        """Wendet komponierte Gewichte auf SNN an."""
+        """Applies the composed weights to the SNN."""
         composed = self.compose()
         self.snn._weight_values = composed
         self.snn._rebuild_sparse_weights()
     
     def protect_frozen_skills(self):
         """
-        EWC-basierter Schutz: Zieht Gewichte zurück zu eingefrorenen Skills.
+        EWC-based protection: pulls weights back towards the frozen skills.
         
-        Sollte NACH jedem R-STDP/Hebbian Lernschritt aufgerufen werden.
-        Stärke des Schutzes skaliert mit ewc_lambda und skill.importance.
+        To be called after every learning step of R-STDP or Hebbian learning.
+        The strength of the protection scales with ewc_lambda and skill.importance.
         
         Mathematik:
           penalty = lambda * importance * (current_weight - frozen_weight)²
           gradient = 2 * lambda * importance * (current_weight - frozen_weight)
           
-        In der Praxis: Gewichte die für eingefrorene Skills wichtig waren
-        werden sanft zurückgezogen wenn Training sie zu weit verschiebt.
+        In practice: weights that were important for frozen skills
+        are pulled back gently when training moves them too far.
         """
         if not any(s.frozen and s.active for s in self.skills.values()):
-            return  # Nichts zu schützen
+            return  # nothing to protect
         
         total_pull = torch.zeros_like(self.snn._weight_values)
         
@@ -307,40 +309,73 @@ class SkillRegistry:
                     skill.importance is not None):
                 continue
             
-            # Ziel-Gewichte für diesen Skill
+            # target weights of this skill
             target = self._baseline_weights + skill.weight_deltas
             
-            # Abweichung vom Ziel
+            # deviation from the target
             deviation = self.snn._weight_values - target
             
-            # EWC Penalty: wichtige Gewichte stärker zurückziehen
+            # EWC penalty: pull important weights back more strongly
             pull = self.ewc_lambda * skill.importance * deviation
             total_pull += pull
         
-        # Anwenden (sanft — nur 1% des Pulls pro Step)
+        # apply (gently: only 1% of the pull per step)
         self.snn._weight_values -= 0.01 * total_pull
     
+    def _keys(self) -> torch.Tensor:
+        i = self.snn._weight_indices
+        return i[0] * self.snn.config.n_neurons + i[1]
+
+    def hold(self, name: str):
+        """From now on learning is pulled back gently to the weights of this frozen skill.
+
+        protect_frozen_skills() cannot do this: its target moves as soon as the next skill begins, it does not know
+        which synapse is which after growth, and with lambda 1000 one step overshoots the target.
+        """
+        self.held[name] = (self._keys().clone(), self.snn._weight_values.clone(), self.skills[name].importance.clone())
+        self._held_at = None
+
+    def _pull_back(self):
+        keys = self._keys()
+        if self._held_at is None or self._held_at[0].shape != keys.shape or not torch.equal(self._held_at[0], keys):
+            parts = []
+            for k, w, imp in self.held.values():
+                order = torch.argsort(k)
+                at = torch.searchsorted(k[order], keys).clamp(max=len(k) - 1)
+                at = order[at]
+                here = k[at] == keys                      # synapses grown later belong to no skill
+                parts.append((torch.where(here, w[at], 0.0), torch.where(here, imp[at], 0.0)))
+            self._held_at = (keys.clone(), parts)
+        w = self.snn._weight_values
+        for target, imp in self._held_at[1]:
+            w = w - 0.01 * imp * (w - target)             # the 1 % per step that the old text promised
+        self.snn._weight_values = w
+        self.snn._dense_weights_dirty = True
+
     def on_training_step(self):
         """
-        Wird nach jedem Lernschritt aufgerufen.
-        Zählt Steps und schützt eingefrorene Skills.
+        Called after every learning step.
+        Counts the steps and protects frozen skills.
         """
         self._training_step_count += 1
         
+        if self.held:
+            self._pull_back()
+            return
         # EWC Protection
         if self._current_skill:
             self.protect_frozen_skills()
     
     def get_active_skills(self) -> List[str]:
-        """Liste aktiver Skill-Namen."""
+        """Names of the active skills."""
         return [n for n, s in self.skills.items() if s.active]
     
     def get_frozen_skills(self) -> List[str]:
-        """Liste eingefrorener Skill-Namen."""
+        """Names of the frozen skills."""
         return [n for n, s in self.skills.items() if s.frozen]
     
     def get_skill_info(self, name: str) -> Optional[Dict]:
-        """Info über einen Skill."""
+        """Information about one skill."""
         if name not in self.skills:
             return None
         s = self.skills[name]
@@ -360,7 +395,7 @@ class SkillRegistry:
         }
     
     def summary(self) -> str:
-        """Übersicht aller Skills."""
+        """Overview of all skills."""
         lines = [f"  Skills ({len(self.skills)}):"]
         for name, s in self.skills.items():
             status = '❄️' if s.frozen else '🔥'
@@ -381,7 +416,7 @@ class SkillRegistry:
     # ================================================================
     
     def save_state(self) -> Dict:
-        """Serialisiert alle Skills für brain_persistence."""
+        """Serialises all skills for brain_persistence."""
         skills_data = {}
         for name, s in self.skills.items():
             skills_data[name] = {
@@ -412,7 +447,7 @@ class SkillRegistry:
         }
     
     def load_state(self, data: Dict):
-        """Stellt alle Skills wieder her."""
+        """Restores all skills."""
         device = self.snn.device
         
         self._current_skill = data.get('current_skill')

@@ -13,16 +13,18 @@ pattern generator, embodied emotions, and reward-modulated spike-timing-dependen
 SNN + cerebellum are designed to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.3).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.4).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
 
-> **Status in v0.8.3.** In the default configuration the learning path does not yet do what the
+> **Status in v0.8.4.** In the default configuration the learning path does not yet do what the
 > architecture describes: in simulation the decoded R-STDP output does not reach the joints, the
-> R-STDP timing rule has an inverted sign, and on the Bittle the cerebellum did not make the torso
-> calmer. Each defect has an opt-in repair; see [CHANGELOG.md](CHANGELOG.md). The repairs become
-> defaults in a later release, after a new reference and a hardware test.
+> R-STDP timing rule has an inverted sign, several modules compute values that nobody reads, and
+> on the Bittle the cerebellum did not make the torso calmer. Each defect has an opt-in repair;
+> `--whole` turns on the connections, the centres, the memory and sleep (see Quick Start). It has
+> run in simulation only, and that it copes better than the default is not shown. See
+> [CHANGELOG.md](CHANGELOG.md).
 
 > **📄 Paper Checkpoints**
 >
@@ -49,6 +51,11 @@ generate the gait — the CPG does.
 (Marr-Albus-Ito, climbing-fibre error → Purkinje learning), the CPG→actor handoff as the actor
 proves competence, Hebbian co-activation, world-model prediction, emotional state, and
 activity-dependent synaptogenesis.
+
+**With `--whole`:** the rules by which the animal picks a target (curiosity, play, fear, one action
+at a time) are hardwired. Learned are what it fears, the map of the place, what it expects where,
+what it likes, and the steering against a steady drift. SNN and cerebellum contribute about 8 % of
+the joint command; the rest is the innate gait.
 
 The interesting behaviour lives in the interaction: reflexes provide the scaffold, learning
 refines it. This is a design principle, not a limitation.
@@ -101,6 +108,22 @@ python flog_server.py
 # Open http://localhost:5050 for the dashboard
 ```
 
+### The whole animal
+
+`--whole` connects all modules and gives the Bittle a place to explore. It chooses targets itself,
+remembers them, gets tired and sleeps. The brain gets no more about its body than the real Bittle
+can feel: its own commands and the inertial sensor. The ultrasonic sensor on the head is an add-on
+that the stock robot does not have. Ball, objects and smells come from simulated senses.
+
+```bash
+python scripts/train_baby.py --creature-name bittle --neural-cpg --scene flat \
+    --hardware-sensors --fresh --snn-substeps 6 --snn-io hardware --snn-io-encoding onoff \
+    --cb-output pf --cb-leg-map bittle --whole --yard --steps 150000   # 5 minutes of its life
+```
+
+`--wake-minutes` and `--sleep-minutes` set its rhythm, `--centres-memory FILE` keeps its memory
+for the next run. `python scripts/train_baby.py --help` explains every switch.
+
 ### Requirements
 
 - Python 3.11+
@@ -116,6 +139,12 @@ analyses, the renderers, the dashboard server — and reports what worked:
 ```bash
 python scripts/smoke_test_release.py --steps 300 --skip-render   # ~5 min
 python scripts/smoke_test_release.py                             # everything, slower
+```
+
+The tests in `tests/` check single parts, each file on its own:
+
+```bash
+python tests/test_whole.py
 ```
 
 A PASS means the code runs on your machine. It says nothing about whether a run learned
@@ -278,6 +307,7 @@ mhflocke/
 │   ├── bridge_bittle_wifi.py       # Bittle hardware bridge (WiFi/WebSocket, same src/brain/)
 │   ├── render_bittle.py            # Bittle training-video renderer (dashboard overlay)
 │   ├── render_insta_reel_bittle.py # Instagram-format renderer
+│   ├── smoke_test_release.py       # Runs every entry point once
 │   └── sonify_flog.py              # Data-driven audio from FLOG
 ├── src/
 │   ├── body/                       # MuJoCo creature, terrain, OpenCat balance/controller
@@ -293,6 +323,9 @@ mhflocke/
 │   │   ├── episode_analyzer.py     # Meta-learning: episode comparison
 │   │   ├── strategy_adapter.py     # Meta-learning: parameter adaptation
 │   │   ├── curiosity_hypothesis.py # Meta-learning: exploration + hypothesis generation
+│   │   ├── action_centres.py       # Curiosity, play, fear: one target, one action
+│   │   ├── place_memory.py         # What was where, surprise, planned ways, likings
+│   │   ├── autonomy.py             # Needs, goals and sleep in the body
 │   │   └── ...
 │   ├── bridge/                     # Task parsing, scene generation, curriculum
 │   ├── viz/                        # Brain3D, dashboard overlay
@@ -304,6 +337,7 @@ mhflocke/
 │       ├── profile.json            # Robot profile + SNN topology
 │       ├── cpg_config.json         # Evolved CPG parameters
 │       └── meshes_obj/             # Collision/visual meshes
+├── tests/                          # One file per topic, runnable alone or with pytest
 ├── docs/
 │   └── FLOG_FORMAT.md
 ├── flog_server.py                  # FLOG analysis + dashboard

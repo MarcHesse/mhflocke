@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-MH-FLOCKE — Baby-KI Training v0.8.0-alpha
-=========================================
+MH-FLOCKE — Baby-KI Training
+============================
 "A puppy learns to walk because falling feels bad and moving feels good."
 
 Based on train_v032.py v0.4.3 with ONE surgical change:
@@ -55,7 +55,51 @@ Usage:
 Author: MH-FLOCKE Level 15 v0.4.3
 """
 
-__version__ = "0.8.9"     # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+__version__ = "0.8.23"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+#   0.8.23 (28.12.2026, PATCH: text only): help for every switch, the banner shows the package version.
+#   0.8.22 (27.12.2026, PATCH: new switches, default off = bit-identical):
+#   --whole, --wire limbs, slopes, nuclei, experience, --plasticity-genome (#451),
+#   --centres-memory and --yard-renew (#445).
+#   0.8.21 (27.12.2026, PATCH: new entries of --wire, default off = bit-identical):
+#   body, prediction, attention, concepts, units, forward, needs, sleep, self (#450, src/brain/autonomy.py).
+#   0.8.20 (26.12.2026, PATCH: new switch, default off = bit-identical):
+#   --wire connects outputs that nobody read (#447); ball, hills and light reach the Bittle scene.
+#   0.8.19 (25.12.2026, PATCH: new switches, default off = bit-identical):
+#   --centres, --centres-without and --yard (#439, #440).
+#   0.8.18 (24.12.2026, PATCH: new switches, default off = bit-identical):
+#   --range-input, --obstacle-course and --avoid (#434, #435).
+#   0.8.17 (24.12.2026, PATCH: new switch, default off = bit-identical):
+#   --cb-course-efference, and --steering-mode stride works with --imu-obstacle when the
+#   reflex uses its own gaits (#428).
+#   0.8.16 (23.12.2026, PATCH: new switches, default off = bit-identical):
+#   --freeze-weights-at, --servo-gain-until and --course-integral (#425).
+#   0.8.15 (23.12.2026, PATCH: new switches, default off = bit-identical):
+#   --cb-course-rule balanced (#416) and --steering-mode stride (#421).
+#   0.8.14 (23.12.2026, PATCH: new flag, default off = bit-identical): --freeze-weights,
+#   control group without learning (#376). FLOG fields weights_frozen, snn_weights_crc
+#   and cb_weights_crc in every run.
+#   0.8.13 (23.12.2026, PATCH: error handling only, bit-identical without an error):
+#   a failing drive loop ends the run instead of training without drives (#402); errors
+#   while writing the body frame are counted in the FLOG field flog_creature_errors
+#   instead of going silent after step 100 (#405); two calls of dream_step removed, a
+#   method that never existed (#393), and two silent handlers around
+#   synaptogenesis.consolidate(). 0.8.12 was never released.
+#   0.8.11 (19.12.2026, PATCH: training log only, bit-identical to both 10k references):
+#   FLOG fields cb_* with the real per-cell cerebellar state (cerebellar_learning 0.5.4,
+#   #383-#387) and pop_synapses_in (incoming SNN synapses per raster population).
+#   The handler around spike_raster no longer swallows errors silently: the first one is
+#   printed with its traceback, all are counted in the FLOG field flog_raster_errors
+#   (rule "real or not at all", #394).
+#   0.8.10 (stamp 06.12.2026, PATCH: new flags only, all default off = bit-identical
+#   to the 10k reference 0.535 / 0.0339 / 0.4394 / 0.0225). Closes a gap: flags
+#   added after the 0.8.9 note were not stamped. Among them (Oct/Nov, #324-#343):
+#   --snn-io-encoding, --cb-output, --cb-attitude-only, --servo-offset/--servo-gain,
+#   --rstdp-causal, --rstdp-w-max, --rstdp-w-max-mh-out, --mh-tonic,
+#   --snn-io-full-scale, run_config.json; 29.11.2026: --heading-reward /
+#   --heading-reward-start / --heading-reward-sham (#361) and --cb-course /
+#   --cb-course-gain / --cb-course-tau / --cb-course-lr with FLOG fields
+#   heading_reward, cb_course_steer, cb_course_err (#363). The date of each flag
+#   is in the logbook entry named; this note does not reconstruct it.
 #   0.8.9 (10.10.2026): --input-encoding {gauss,linear} and --snn-decoder {step,ema}
 #   (#312), defaults gauss/step = off, bit-identical. Applied in the Bittle block next
 #   to motor_scale. 11.10.2026: --snn-motor-path {off,add} + --snn-motor-weight (#318),
@@ -98,6 +142,7 @@ import mujoco
 from collections import deque
 import gc as _gc
 
+from src import __version__ as _PACKAGE_VERSION
 from src.body.genome import Genome
 from src.body.mujoco_creature import MuJoCoCreature, MuJoCoCreatureBuilder
 from src.body.mujoco_world import MuJoCoWorld
@@ -598,6 +643,32 @@ def lock_neck_joint(model, data, angle=0.0):
     return qadr
 
 
+class CourseIntegral:
+    """Plain integral controller against a steady turn, the comparison for the course zone (#425).
+
+    steer = -KI x (angle turned so far), limited like stride steering. While held it keeps
+    its last value, as the frozen zone keeps its weights.
+    """
+    LIMIT = 0.6
+
+    def __init__(self, ki):
+        self.ki, self.steer, self.held = float(ki), 0.0, False
+
+    def update(self, yaw_rate, dt):
+        if not self.held:
+            self.steer = max(-self.LIMIT, min(self.LIMIT, self.steer - self.ki * yaw_rate * dt))
+        return self.steer
+
+
+def restore_servo_gain(model, interventions):
+    """Undo every --servo-gain in the MuJoCo model. Returns the number of servos."""
+    weak = [i for i in interventions if i['type'] == 'servo_gain']
+    for i in reversed(weak):              # the same servo may have been weakened twice
+        model.actuator_gainprm[i['actuator'], 0] = i['kp_before']
+        model.actuator_biasprm[i['actuator'], :3] = i['biasprm_before']
+    return len(weak)
+
+
 class CompetenceGate:
     """Competence-gated CPG->Actor handoff. Resolves Issue #45.
     
@@ -702,10 +773,14 @@ def main():
         (3.0, 2.0, 0.12),   # Stage 4: original position (~34°)
     ]
     parser = argparse.ArgumentParser(description='MH-FLOCKE Level 15 v0.4.3')
-    parser.add_argument('--scene', type=str, default='walk on hilly grassland')
-    parser.add_argument('--steps', type=int, default=200000)
-    parser.add_argument('--xml', type=str, default='creatures/dm_quadruped/creature.xml')
-    parser.add_argument('--log-every', type=int, default=1000)
+    parser.add_argument('--scene', type=str, default='walk on hilly grassland',
+                        help="Text that names the terrain and the task, e.g. 'flat' or 'walk on hilly grassland'.")
+    parser.add_argument('--steps', type=int, default=200000,
+                        help='Control steps of the run.')
+    parser.add_argument('--xml', type=str, default='creatures/dm_quadruped/creature.xml',
+                        help='MJCF model to use instead of the one in the folder of --creature-name.')
+    parser.add_argument('--log-every', type=int, default=1000,
+                        help='Steps between two lines of the console and two full FLOG frames.')
     parser.add_argument('--record-interval', type=int, default=10,
                         help='Cadence (steps) for logging the body POSE (qpos/qvel) used for MuJoCo '
                              'replay in render_bittle. Default 10 (~20 Hz, bit-identical). Set 1 for '
@@ -918,7 +993,7 @@ def main():
                         help='Task #84 step 4: radius (m) within which the away-from-danger drive acts. '
                              'Slightly wider than --wall-memory-radius by default, so the body starts '
                              'drifting away before the aversion signal itself peaks.')
-    parser.add_argument('--steering-mode', choices=('offset', 'gait_blend'), default='offset',
+    parser.add_argument('--steering-mode', choices=('offset', 'gait_blend', 'stride'), default='offset',
                         help='Task #92: HOW a steering command turns the body (OpenCat creatures only). '
                              "'offset' (default) is the legacy path: a static bias on the shoulder joints. "
                              'Measured in isolation (knowledge #271): ~4 deg/s of steering span at full '
@@ -930,6 +1005,9 @@ def main():
                              '(trF -> trL, mirrored for right turns). Measured: 13.6 deg/s of span, 3.4x '
                              'the legacy path, and bit-identical to it at zero steering. Those tables come '
                              'from the OpenCat firmware, so this also works on the real Bittle. '
+                             "'stride' makes the steps longer on the outside of the curve and "
+                             'shorter on the inside (#421), limited to 0.6; forward gaits only, '
+                             'not tried on the real Bittle. '
                              'Every recorded run predating task #92 used offset, which is why it stays '
                              'the default -- but no wall-avoidance mechanism can work with it.')
     parser.add_argument('--steering-constant', type=float, default=0.0,
@@ -1006,31 +1084,42 @@ def main():
     parser.add_argument('--no-wall-reset', dest='no_wall_reset', action='store_true',
                         help='Do not teleport-reset on wall contact (Issue #103) — robot stays '
                              'blocked against the wall. For continuous learning / the wall test.')
-    parser.add_argument('--timestep', type=float, default=0.005)
-    parser.add_argument('--snn-substeps', type=int, default=3)
-    parser.add_argument('--no-flog', action='store_true')
+    parser.add_argument('--timestep', type=float, default=0.005,
+                        help='Physics timestep in seconds.')
+    parser.add_argument('--snn-substeps', type=int, default=3,
+                        help='Substeps of the spiking network per control step.')
+    parser.add_argument('--no-flog', action='store_true',
+                        help='Write no training_log.bin.')
     parser.add_argument('--dashboard', action='store_true',
         help='Live dashboard: push the real flog_data dict to the ws://localhost:5001 '
              'broadcaster (dashboard_views #61) for src/viz/sim_live.html. Default OFF = '
              'bit-identical. Live cadence follows --log-every (use 1 for a smooth view); '
              'needs FLOG on and `pip install websockets`. Pure observability, no SNN change.')
-    parser.add_argument('--no-cerebellum', action='store_true')
-    parser.add_argument('--no-terrain', action='store_true')
-    parser.add_argument('--no-llm', action='store_true')
+    parser.add_argument('--no-cerebellum', action='store_true',
+                        help='Run without the cerebellum.')
+    parser.add_argument('--no-terrain', action='store_true',
+                        help='Flat floor, whatever --scene says.')
+    parser.add_argument('--no-llm', action='store_true',
+                        help='Do not ask a language model about the scene, use the built-in knowledge.')
     parser.add_argument('--no-drives', action='store_true', help='Disable autonomous drive loop')
     parser.add_argument('--no-sensory', action='store_true', help='Disable sensory environment (no scent/sound)')
     parser.add_argument('--phototaxis', action='store_true',
                         help='Use light-based navigation instead of scent (camera bilateral brightness)')
     parser.add_argument('--drift-profile', type=str, default=None,
                         help='Path to hardware drift profile JSON (e.g. creatures/freenove/drift_profiles/measured_marc_01.json)')
-    parser.add_argument('--difficulty', type=float, default=None)
-    parser.add_argument('--pci-interval', type=int, default=500)
-    parser.add_argument('--resume', type=str, default=None)
+    parser.add_argument('--difficulty', type=float, default=None,
+                        help='Difficulty of the terrain, 0 to 1. Default: from the scene.')
+    parser.add_argument('--pci-interval', type=int, default=500,
+                        help='Steps between two measurements of the PCI.')
+    parser.add_argument('--resume', type=str, default=None,
+                        help='Checkpoint to continue from.')
     parser.add_argument('--fresh', action='store_true',
                         help='Skip loading brain.pt — start with completely fresh SNN + cognitive state')
     parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
-    parser.add_argument('--skip-morph-check', action='store_true')
-    parser.add_argument('--creature-name', type=str, default='Mogli')
+    parser.add_argument('--skip-morph-check', action='store_true',
+                        help='Do not check the MJCF model (actuators, height) before the run.')
+    parser.add_argument('--creature-name', type=str, default='Mogli',
+                        help='Folder in creatures/ with the model and profile.json.')
     parser.add_argument('--auto-reset', type=int, default=0,
                         help='Auto-reset after N consecutive fallen steps (0=disabled, 500=recommended for Go2). '
                              'Biology: mother helps fallen pup. SNN/cerebellum weights preserved.')
@@ -1090,6 +1179,47 @@ def main():
                              'position actuator IDX by FACTOR in the MJCF model (gainprm[0] and '
                              'biasprm[1]; a servo offset is kept). Repeatable. Bittle order as '
                              'for --servo-offset.')
+    parser.add_argument('--servo-gain-until', type=int, default=0, metavar='N',
+                        help='Logbook #425: the servos of --servo-gain get their full strength '
+                             'back at step N. 0 = never.')
+    parser.add_argument('--course-integral', type=float, default=0.0, metavar='KI',
+                        help='Logbook #425, comparison only: a plain integral controller on the '
+                             'gyro yaw rate steers against a turn, KI in steering units per rad. '
+                             'Not a brain, not together with --cb-course. 0 = off.')
+    # 29.11.2026 (logbook #363): cerebellar course zone. A separate pair of
+    # Purkinje groups (turn left / turn right), taught by a climbing fibre from
+    # the gait-cycle average of the yaw rate; its output steers the CPG. Needs
+    # --steering-mode gait_blend (offset is inert, #282). Default off.
+    parser.add_argument('--cb-course', action='store_true',
+                        help='Cerebellar course zone: learned steering against a steady drift '
+                             '(locomotor adaptation, #363). Needs --steering-mode gait_blend or stride.')
+    parser.add_argument('--cb-course-rule', choices=('legacy', 'balanced'), default='legacy',
+                        help="Course zone learning rule. 'balanced' (#416): spontaneous climbing-fibre "
+                             'rate of 1 Hz, moved up or down by the error, LTP and LTD cancel at rest. '
+                             'The parallel-fibre drive is small, so it needs a gain of about 30.')
+    parser.add_argument('--cb-course-efference', type=float, default=0.0, metavar='K',
+                        help='Course zone, rule balanced (#428): yaw rate in rad/s that the creature '
+                             'expects per unit of its own deliberate steering. Taken off the error, so '
+                             'turns it wants are not unlearned. 0 = off.')
+    parser.add_argument('--cb-course-gain', type=float, default=1.0,
+                        help='Course zone: DCN difference -> steering command (default 1.0).')
+    parser.add_argument('--cb-course-tau', type=float, default=480.0,
+                        help='Course zone: yaw-rate average in control steps (default 480).')
+    parser.add_argument('--cb-course-lr', type=float, default=1.0,
+                        help='Course zone: multiplier on the cerebellar LTD/LTP rates (default 1.0).')
+    # 29.11.2026 (logbook #360/#361): goal-directed heading reward.
+    # r = -K * e * w, e = yaw minus the goal heading (wrapped), w = yaw rate.
+    # This is d/dt(-K/2 * e^2): positive while the heading error shrinks,
+    # negative while it grows. Immediate (every step), signed, and blind to the
+    # cause of a drift. Added to the learning signal on top of the intrinsic
+    # blend. Default 0.0 -> bit-identical. Tested 29.11.: no effect (#361).
+    parser.add_argument('--heading-reward', type=float, default=0.0,
+                        help='Goal-directed heading reward gain K (default 0 = off).')
+    parser.add_argument('--heading-reward-start', type=int, default=500,
+                        help='Control step at which the goal heading is taken (default 500).')
+    parser.add_argument('--heading-reward-sham', action='store_true',
+                        help='Control: random sign on the heading reward every step '
+                             '(same magnitude, no information).')
     parser.add_argument('--vestibular-yaw-threshold', type=float, default=0.3,
                         help='17.10.2026: yaw rate (rad/s) above which vestibular discomfort '
                              'starts. Default 0.3 (17 deg/s) = unchanged; a drift of ~2.5 deg/s '
@@ -1141,6 +1271,15 @@ def main():
                              'output neurons (bilateral joint pairs). Both projections are '
                              'protected from R-STDP, so their birth asymmetry otherwise stays '
                              'for the whole run. Default off.')
+    parser.add_argument('--freeze-weights', action='store_true',
+                        help='Logbook #376: control group. All connections of the controlling '
+                             'network keep their value for the whole run: SNN weights and '
+                             'synapses, cerebellar PF-PkC and course weights, learned gains of '
+                             'the olive. Checked by a checksum. World model, memory, '
+                             'neuromodulators and the competence gate still adapt.')
+    parser.add_argument('--freeze-weights-at', type=int, default=0, metavar='N',
+                        help='Logbook #425: learn until step N, then hold every connection as '
+                             '--freeze-weights does. Shows what was stored. 0 = off.')
     parser.add_argument('--synaptic-scaling', action='store_true',
                         help='Logbook #318: after each R-STDP step, scale the summed '
                              'excitatory and the summed inhibitory input from motor_hidden '
@@ -1271,7 +1410,130 @@ def main():
                              '=> bit-identical. Changes behaviour when set => A/B, not a regression.')
     parser.add_argument('--curiosity-lp-scale', type=float, default=1.0,
                         help='Lever C: scale of the learning-progress reward (default 1.0).')
+    parser.add_argument('--range-input', action='store_true',
+                        help='Four extra SNN inputs tuned to ultrasonic distances (#432). Needs '
+                             '--head-sensor, --lock-neck, --hardware-sensors and --snn-io hardware '
+                             '--snn-io-encoding onoff.')
+    parser.add_argument('--obstacle-course', default='', metavar='TRAIN:TEST',
+                        help='Boxes appear one after the other in front of the robot (#434): TRAIN '
+                             'approaches with learning, then TEST with the avoidance zone held. The '
+                             'run ends after the last one. Needs --head-sensor and --lock-neck.')
+    parser.add_argument('--avoid', choices=('off', 'learn', 'random', 'fixed'), default='off',
+                        help='What turns the robot before the emergency reflex on the obstacle course: '
+                             'learn = cerebellar zone taught by the reflex, random = same zone with '
+                             'lessons at random times, fixed = always below 0.60 m, off = nothing.')
+    parser.add_argument('--avoid-lr', type=float, default=3.0, help='Learning rate of the avoidance zone.')
+    parser.add_argument('--avoid-gain', type=float, default=100.0, help='Output gain of the avoidance zone.')
+    parser.add_argument('--avoid-olive', type=float, default=0.1,
+                        help='Nucleo-olivary inhibition: unneeded avoidance fades. 0 = off.')
+    parser.add_argument('--centres', choices=('off', 'on'), default='off',
+                        help='Target map and selection (#440): curiosity, play and learned fear decide '
+                             'where the robot goes and which one thing it does. Replaces the tempo of the '
+                             'drive loop and the smell reflex. Needs --head-sensor, --lock-neck and '
+                             '--steering-mode stride.')
+    parser.add_argument('--centres-without', default='', metavar='PART[,PART]',
+                        help='Leave out parts of --centres: curiosity, play, fear, habituation, selection, frustration.')
+    parser.add_argument('--yard', action='store_true',
+                        help='Play yard (#440): walls, boxes, scent spots, objects and a ball; one YARD '
+                             'line per minute. Needs --head-sensor and --lock-neck.')
+    _WIRES = ('boredom', 'neuromod', 'distance', 'window', 'behaviours', 'planner',
+              'serotonin', 'golgi', 'progress', 'hypotheses', 'skills', 'others',
+              'body', 'prediction', 'attention', 'concepts', 'units', 'forward', 'needs', 'sleep', 'self',
+              'limbs', 'slopes', 'nuclei', 'experience', 'tempo')
+    parser.add_argument('--wake-minutes', type=float, default=10.0,
+                        help='--wire sleep: world minutes until a quiet animal is tired (default 10; moving makes tired sooner).')
+    parser.add_argument('--sleep-minutes', type=float, default=1.5, help='--wire sleep: world minutes of a sleep (default 1.5).')
+    parser.add_argument('--wire', default='', metavar='LIST',
+                        help='Connect outputs that nobody read (#447), comma separated or all: ' + ', '.join(_WIRES))
+    parser.add_argument('--centres-memory', nargs='?', const='', default=None, metavar='FILE',
+                        help='Place memory for --centres on (#445): map, remembered things, surprise, planned '
+                             'ways, learned liking. With FILE it is loaded if there, and saved every 10 s of life.')
+    parser.add_argument('--yard-renew', type=float, default=0.0, metavar='SECONDS',
+                        help='Play yard: every so many seconds one object is exchanged for a new one (#445).')
+    parser.add_argument('--plasticity-genome', default='', metavar='FILE',
+                        help='Learning rule from a genome: JSON with fields of PlasticityGenome (evolved_plasticity.py).')
+    parser.add_argument('--honest-body', action='store_true',
+                        help='Sim-to-real (#453): nothing about the body that the real Bittle cannot feel. Its servos report no '
+                             'position (see --joint-feedback), so the brain knows only its own commands, as on the bridge: no limb '
+                             'monitor, no forward model of the joints, the gait is rated by the inertial sensor. No height, no sideways '
+                             'speed, a fall is a tilt. Bittle with --hardware-sensors only.')
+    parser.add_argument('--joint-feedback', action='store_true',
+                        help='With --honest-body: the servos do report their position (#454), as on a robot with feedback '
+                             'servos. Limb monitor and forward model of the joints are on. Without it the profile of the '
+                             'robot decides (src/body/bittle.py, FEELS); the Bittle has none.')
+    parser.add_argument('--whole', action='store_true',
+                        help='The whole animal (#451): --wire all, --centres on --centres-memory --steering-mode stride '
+                             '--head-sensor --lock-neck and the cerebellar course zone as measured in #428. Bittle only.')
     args = parser.parse_args()
+    if args.whole:
+        args.wire, args.centres, args.steering_mode = args.wire or 'all', 'on', 'stride'
+        args.centres_memory = args.centres_memory if args.centres_memory is not None else ''
+        args.head_sensor = args.head_sensor if args.head_sensor is not None else parser.parse_args(['--head-sensor']).head_sensor
+        args.lock_neck = args.lock_neck if args.lock_neck is not None else parser.parse_args(['--lock-neck']).lock_neck
+        args.honest_body = True                          # the servos report nothing
+        args.honest_velocity = args.honest_map = True      # speed and place from the own steps and the gyro, as on the real one (#301)
+        if not args.cb_course:
+            args.cb_course, args.cb_course_rule, args.cb_course_gain, args.cb_course_efference = True, 'balanced', 30.0, 0.17
+    if args.honest_body and not (args.hardware_sensors and args.creature_name == 'bittle'):
+        raise SystemExit('--honest-body is for --creature-name bittle with --hardware-sensors')
+    if args.joint_feedback and not args.honest_body:
+        raise SystemExit('--joint-feedback needs --honest-body or --whole')
+    if args.honest_body:
+        from src.body.bittle import FEELS
+        args.joint_feedback = args.joint_feedback or 'joints' in FEELS
+    _no_angles = args.honest_body and not args.joint_feedback      # the brain knows only what it told the servos
+    if args.centres_memory is not None and args.centres != 'on':
+        raise SystemExit('--centres-memory needs --centres on')
+    if args.yard_renew < 0 or (args.yard_renew and not args.yard):
+        raise SystemExit('--yard-renew needs --yard and a positive number of seconds')
+    args.wire = sorted(_WIRES if args.wire == 'all' else {w for w in args.wire.split(',') if w})
+    if set(args.wire) - set(_WIRES):
+        raise SystemExit(f'--wire: unknown {sorted(set(args.wire) - set(_WIRES))}, there are {", ".join(_WIRES)}')
+    if 'self' in args.wire and 'attention' not in args.wire:
+        raise SystemExit('--wire self competes for attention: it needs attention, too')
+    if args.no_drives and set(args.wire) & {'behaviours', 'planner'}:
+        raise SystemExit('--wire behaviours and planner need the drive loop, not --no-drives')
+    if args.centres == 'on' or args.yard:
+        if args.head_sensor is None or args.lock_neck is None or args.obstacle_course or args.imu_obstacle:
+            raise SystemExit('--centres and --yard need --head-sensor --lock-neck, and neither '
+                             '--obstacle-course nor --imu-obstacle')
+    if args.centres == 'on' and (args.steering_mode != 'stride' or args.no_drives):
+        raise SystemExit('--centres on needs --steering-mode stride and the drives')
+    if args.centres_without and args.centres != 'on':
+        raise SystemExit('--centres-without needs --centres on')
+    if args.range_input and not (args.head_sensor is not None and args.lock_neck is not None
+                                 and args.hardware_sensors and args.snn_io == 'hardware'
+                                 and args.snn_io_encoding == 'onoff'):
+        raise SystemExit('--range-input needs --head-sensor --lock-neck --hardware-sensors '
+                         '--snn-io hardware --snn-io-encoding onoff')
+    if args.obstacle_course:
+        try:
+            args.obstacle_course = tuple(int(v) for v in args.obstacle_course.split(':'))
+            _ok = len(args.obstacle_course) == 2 and min(args.obstacle_course) >= 0 and sum(args.obstacle_course) > 0
+        except ValueError:
+            _ok = False
+        if not _ok:
+            raise SystemExit('--obstacle-course needs TRAIN:TEST, for example 30:10')
+        if args.head_sensor is None or args.lock_neck is None or args.imu_obstacle \
+                or args.steering_mode != 'stride':
+            raise SystemExit('--obstacle-course needs --head-sensor --lock-neck --steering-mode stride '
+                             'and has its own reflex: not together with --imu-obstacle')
+    if args.avoid != 'off' and not args.obstacle_course:
+        raise SystemExit('--avoid needs --obstacle-course')
+    if args.avoid in ('learn', 'random') and not args.range_input:
+        raise SystemExit(f'--avoid {args.avoid} needs --range-input')
+    if args.freeze_weights and args.freeze_weights_at:
+        raise SystemExit('--freeze-weights already holds the weights from the start; '
+                         '--freeze-weights-at would mean something else')
+    if args.servo_gain_until and not args.servo_gain:
+        raise SystemExit('--servo-gain-until needs --servo-gain')
+    if args.course_integral and (args.cb_course or args.steering_mode == 'offset'):
+        raise SystemExit('--course-integral is the comparison for --cb-course: use one of them, '
+                         'with --steering-mode stride or gait_blend')
+    for _flag, _at in (('--freeze-weights-at', args.freeze_weights_at),
+                       ('--servo-gain-until', args.servo_gain_until)):
+        if _at and not 0 < _at < args.steps:
+            raise SystemExit(f'{_flag} {_at} lies outside the run of {args.steps} steps')
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     total_steps = args.steps
@@ -1286,7 +1548,7 @@ def main():
         torch.backends.cudnn.benchmark = False
 
     print(f'\n{"="*65}')
-    print(f'  MH-FLOCKE -- Baby-KI v0.8.0-alpha')
+    print(f'  MH-FLOCKE -- Baby-KI v{_PACKAGE_VERSION} (train_baby {__version__})')
     print(f'  "A puppy learns to walk because falling feels bad."')
     _blend = args.reward_blend
     if _blend == 0.0:
@@ -1355,6 +1617,11 @@ def main():
     print(f'\n  -- Phase 3: Building World --')
 
     genome = Genome()
+    if args.plasticity_genome:
+        from src.brain.evolved_plasticity import PlasticityGenome
+        with open(args.plasticity_genome, encoding='utf-8') as _f:
+            genome.plasticity_genome = PlasticityGenome(**json.load(_f)).__dict__      # unknown fields are an error
+        print(f'  *** LEARNING RULE from {args.plasticity_genome} (#451) ***')
     world = MuJoCoWorld(render=False)
 
     # Detect ball scene from scene text (inject ball as scene object, not model part)
@@ -1413,6 +1680,15 @@ def main():
                     print('    WARNING: --lock-neck is OFF. The neck is free and the stand '
                           'keyframe puts the head 23.7 deg off the body axis, so the beam '
                           'does not point where you think it does.')
+            if args.obstacle_course:
+                from src.body.obstacle_course import inject_box
+                xml_string = inject_box(xml_string)
+            if args.yard:
+                if _scene_has_ball or _scene_has_wall or _scene_has_light:
+                    raise SystemExit('--yard needs a scene without ball, wall or light')
+                from src.body.play_yard import Yard
+                args.yard = Yard(seed, args.yard_renew)
+                xml_string = args.yard.inject(xml_string)
             # Write temp file next to original (so <include> paths resolve)
             temp_xml = os.path.join(os.path.dirname(xml_path), f'_train_temp_{_pid}.xml')
             with open(temp_xml, 'w') as f:
@@ -1427,7 +1703,8 @@ def main():
                 profile=profile,
                 izh_cerebellum=_izh_cerebellum,
                 protect_cerebellum=_protect_cerebellum,
-                bilateral_symmetry=_bilateral_symmetry)
+                bilateral_symmetry=_bilateral_symmetry,
+                range_input=args.range_input)
             # Clean up the temp files -- unless --keep-patched-xml is set.
             # The ultrasonic sensor exists ONLY in this patched copy, so a viewer
             # that builds its rig from the unpatched scene renders a robot with no
@@ -1501,9 +1778,9 @@ def main():
         _snn_el = getattr(creature, 'snn', None)
         if _snn_el is not None and hasattr(_snn_el, 'config'):
             if _el_args[0] is not None:
-                # Lokaler Alias: main() enthaelt weiter unten ein 'import math',
-                # wodurch 'math' fuer die gesamte Funktion lokal wird und hier noch
-                # nicht gebunden ist (UnboundLocalError).
+                # local alias: further down main() contains an 'import math',
+                # which makes 'math' local to the whole function and
+                # not yet bound here (UnboundLocalError).
                 import math as _math
                 _snn_el.config.eligibility_decay = float(_el_args[0])
                 _snn_el._elig_decay = float(_el_args[0])
@@ -1517,7 +1794,7 @@ def main():
                 print(f'  Eligibility consume: {_el_args[1]} after each reward')
         else:
             print('  WARNING: --eligibility-* requested but no SNN config found')
-    # PE/R-Mischung im Lernsignal (#215). Default None => Config unberuehrt.
+    # Mix of prediction error and reward in the learning signal (#215). Default None => config untouched.
     if getattr(args, 'pe_blend', None) is not None:
         _snn_pe = getattr(creature, 'snn', None)
         if _snn_pe is not None and hasattr(_snn_pe, 'config'):
@@ -1554,7 +1831,6 @@ def main():
         print(f'  Curiosity: learning-progress mode ON (lp_scale={args.curiosity_lp_scale}; Lever C, Task #84)')
     # Dream consolidation: enabled for wall training (Issue #103).
     # Periodic dreams at interval=500 (~every 16s at 30ms/step).
-    # PLUS: explicit dream after each wall hit for obstacle pattern consolidation.
     # Previous: interval=0 (disabled) or 100 (too expensive at 400ms/cycle).
     # At 500: ~40 dream cycles per 20k run, manageable overhead.
     creature.brain.config.dream_interval = 500
@@ -1757,6 +2033,13 @@ def main():
     if _use_opencat_gait:
         # Bittle: use OpenCat controller (firmware-level abstraction)
         from src.body.opencat_controller import OpenCatController
+        if args.steering_mode == 'stride' and args.imu_obstacle and args.imu_ob_reverse in ('on', 'signed'):
+            raise SystemExit('--steering-mode stride is measured for forward gaits only; --imu-obstacle '
+                             'needs --imu-ob-reverse inplace, backgait or off with it (#421, #428)')
+        if args.cb_course_efference and not (args.cb_course and args.cb_course_rule == 'balanced'
+                                             and args.steering_mode == 'stride'):
+            raise SystemExit('--cb-course-efference needs --cb-course --cb-course-rule balanced '
+                             '--steering-mode stride')
         spinal_cpg = OpenCatController(steering_mode=args.steering_mode)
         spinal_cpg.set_gait('trot')
         print(f'  CPG: OPENCAT CONTROLLER (walk={spinal_cpg.cycle_time:.3f}s, '
@@ -1801,8 +2084,8 @@ def main():
     # without overwhelming the stable CPG pattern.
     _disable_reflexes = _use_opencat_gait
     if _disable_reflexes:
-        # SNN-Anteil am Motor. Fest verdrahtet 0.3; seit 26.07.2026 ueber
-        # --snn-motor-scale einstellbar, Default unveraendert.
+        # share of the SNN in the motor command. Was fixed at 0.3; since 26.07.2026
+        # set by --snn-motor-scale, default unchanged.
         _ms = getattr(args, 'snn_motor_scale', None)
         _ms = 0.3 if _ms is None else float(_ms)
         # Input encoding (#312), applied where motor_scale is set. The summary
@@ -1851,12 +2134,33 @@ def main():
             cb.config.attitude_only = True
             print('  *** CEREBELLUM ATTITUDE-ONLY: attitude climbing fibres, knees only '
                   '(logbook #333) -- NOT comparable to earlier runs ***')
+        if cb is not None and getattr(args, 'cb_course', False):
+            cb.config.course_zone = True
+            cb.config.course_gain = float(args.cb_course_gain)
+            cb.config.course_tau = float(args.cb_course_tau)
+            cb.config.course_lr = float(args.cb_course_lr)
+            cb.config.course_rule = args.cb_course_rule
+            cb.config.course_dt = float(args.timestep)
+            cb.config.course_efference = float(args.cb_course_efference)
+            print(f'  *** CEREBELLUM COURSE ZONE: gain {cb.config.course_gain:g}, '
+                  f'tau {cb.config.course_tau:g}, lr x{cb.config.course_lr:g}, '
+                  f'rule {cb.config.course_rule}, efference {cb.config.course_efference:g} '
+                  f'(logbook #363) -- NOT comparable to earlier runs ***')
+            if getattr(args, 'steering_mode', 'offset') == 'offset':
+                print('  WARNING: --cb-course without --steering-mode gait_blend or stride: '
+                      'the offset steering mode is inert (#282), the zone cannot act.')
+        elif getattr(args, 'cb_course', False):
+            print('  WARNING: --cb-course needs the cerebellum (--no-cerebellum is set).')
+        if args.course_integral:
+            print(f'  *** COURSE INTEGRAL: plain controller, KI {args.course_integral:g} per rad '
+                  f'(logbook #425) -- comparison, not a brain ***')
         for _sg in getattr(args, 'servo_gain', []) or []:
             # Weak servo (17.10.2026): scale kp in the model, keep any offset.
             _idx_g, _fac_g = _sg.split(':')
             _idx_g, _fac_g = int(_idx_g), float(_fac_g)
             _mdl = creature.world._model
             _kp0 = float(_mdl.actuator_gainprm[_idx_g, 0])
+            _bias0 = [float(x) for x in _mdl.actuator_biasprm[_idx_g, :3]]
             if abs(float(_mdl.actuator_biasprm[_idx_g, 1]) + _kp0) > 1e-6 * max(1.0, _kp0):
                 raise SystemExit(f'--servo-gain: actuator {_idx_g} is not a plain '
                                  f'position actuator (biasprm[1] != -kp)')
@@ -1870,6 +2174,7 @@ def main():
             args._interventions.append({
                 'type': 'servo_gain', 'actuator': _idx_g, 'factor': _fac_g,
                 'kp_before': _kp0, 'kp_after': float(_mdl.actuator_gainprm[_idx_g, 0]),
+                'biasprm_before': _bias0, 'until_step': args.servo_gain_until or None,
                 'biasprm_after': [float(x) for x in _mdl.actuator_biasprm[_idx_g, :3]]})
         for _so in getattr(args, 'servo_offset', []) or []:
             # Servo calibration error (17.10.2026): shift the position
@@ -1996,6 +2301,8 @@ def main():
         # Immediate damage from start
         n_act = world.n_actuators
         leg_map = {'FL': 0, 'FR': 1, 'RL': 2, 'RR': 3}
+        if 'limbs' in args.wire and n_act == 8:         # actuators of the Bittle: RF LF RR LR
+            leg_map = {'FR': 0, 'FL': 1, 'RR': 2, 'RL': 3}
         leg_id = leg_map.get(args.leg_damage.upper())
         if leg_id is not None:
             jpleg = n_act // 4
@@ -2024,22 +2331,24 @@ def main():
     # --- Issue #57: Autonomous Drive Loop ---
     drive_bridge = None
     if not args.no_drives:
-        try:
-            from src.behavior.drive_motor_bridge import DriveMotorBridge
-            drive_bridge = DriveMotorBridge(
-                creature_type='dog',
-                scene_instruction=scene_inst,
-                drive_limits=profile.get('drive_limits') if profile else None,
-            )
-            print(f'\n  -- Drive Loop: ACTIVE --')
-            print(f'  Behaviors: {", ".join(drive_bridge.knowledge.get_all_names())}')
-            print(f'  Drive → BehaviorPlanner → MotorPattern → CPG freq/amp modulation')
-            if profile and 'drive_limits' in profile:
-                dl = profile['drive_limits']
-                print(f'  Drive limits: freq={dl.get("freq_min", "none")}-{dl.get("freq_max", "none")} amp={dl.get("amp_min", "none")}-{dl.get("amp_max", "none")}')
-        except Exception as e:
-            print(f'\n  Drive Loop: init failed ({e}), running without drives')
-            drive_bridge = None
+        # No fallback: a run without drives is a different experiment and has to be
+        # asked for with --no-drives (#402).
+        from src.behavior.drive_motor_bridge import DriveMotorBridge
+        drive_bridge = DriveMotorBridge(
+            creature_type='dog',
+            scene_instruction=scene_inst,
+            drive_limits=profile.get('drive_limits') if profile else None,
+        )
+        if 'behaviours' in args.wire:
+            from src.bridge.understand import UnderstandEngine
+            _n_new = UnderstandEngine().inject_into_behavior_knowledge(knowledge['understand_result'], drive_bridge.knowledge)
+            print(f'  *** WIRE behaviours: {_n_new} from the scene text, the planner can choose them (#447) ***')
+        print(f'\n  -- Drive Loop: ACTIVE --')
+        print(f'  Behaviors: {", ".join(drive_bridge.knowledge.get_all_names())}')
+        print(f'  Drive → BehaviorPlanner → MotorPattern → CPG freq/amp modulation')
+        if profile and 'drive_limits' in profile:
+            dl = profile['drive_limits']
+            print(f'  Drive limits: freq={dl.get("freq_min", "none")}-{dl.get("freq_max", "none")} amp={dl.get("amp_min", "none")}-{dl.get("amp_max", "none")}')
     else:
         print(f'\n  -- Drive Loop: DISABLED (--no-drives) --')
 
@@ -2427,6 +2736,7 @@ def main():
 
     # Drive loop state (for logging)
     current_behavior = 'walk'
+    creature.brain.synaptogenesis.window_copies = 'window' in args.wire
     current_freq_scale = 1.0
     current_amp_scale = 1.0
 
@@ -2565,6 +2875,70 @@ def main():
     # --- Hypothesis Generator (Meta-Learning Loop Phase D) ---
     hypothesis_generator = HypothesisGenerator(min_insight_confidence=0.5)
     print(f'  HypothesisGenerator: v0.1.0 (Phase D meta-learning loop)')
+    creature.brain.drives.use_progress = 'progress' in args.wire
+    _legs, _leg_qpos = None, None
+    if set(args.wire) & {'limbs', 'slopes'} and world.n_actuators == 8:      # the Bittle: actuators RF LF RR LR, joints in another order
+        from src.body import bittle as _bittle
+        _legs = _bittle.LEG_ACTUATORS
+        _leg_qpos = world._model.jnt_qposadr[world._model.actuator_trnid[_legs, 0]]
+        if not args.hardware_sensors:                      # the real Bittle has no foot sensors (#389)
+            foot_sensor.feel_with(world._model, _bittle.FOOT_BODIES)
+    creature._honest_body, creature._no_angles = bool(args.honest_body), _no_angles
+    if 'limbs' in args.wire and _legs:
+        _ba_enabled = body_awareness.enabled = not _no_angles      # without a measured angle no leg can be found lame
+        body_awareness.asked = 0.05
+        spinal_cpg._leg_amplitude_scale = [1.0] * 4
+        print('  *** LIMBS: joints and legs of the Bittle in the right order, limb monitor '
+              + ('off, the servos report nothing' if _no_angles else 'on') + '; foot sensors '
+              + ('none, like the real one' if args.hardware_sensors else 'on') + ' (#451, #389) ***')
+    if 'slopes' in args.wire:
+        terrain_reflex.for_small_body()
+    if 'nuclei' in args.wire and cb is not None:
+        cb.wake_cells()
+    _experience = None
+    if 'experience' in args.wire:
+        from src.brain.experience import Experience
+        _experience = Experience(episode_analyzer, strategy_adapter, curiosity_explorer)
+        creature.brain.push = _experience.push
+    if 'body' in args.wire and args.hardware_sensors:
+        # the other sensor list has these values where the brain looks for them already
+        _n = world.n_actuators
+        creature.brain.sense_map = {'upright': 13, 'joints': _n} if _n <= 8 else {'upright': 17, 'joints': _n}
+        _jm = world._model
+        _js = [next(j for j in range(_jm.njnt) if _jm.jnt_qposadr[j] == creature._qpos_offset + k) for k in range(_n)]
+        if _no_angles:                                # commands come in the order of the actuators
+            _js = _jm.actuator_trnid[:_n, 0]
+        creature.brain.joint_range = (_jm.jnt_range[_js, 0].copy(), _jm.jnt_range[_js, 1].copy())
+    if 'prediction' in args.wire:
+        creature.brain.world_model.enable_readout()
+    creature.brain.synaptogenesis.completes = 'concepts' in args.wire
+    if 'units' in args.wire:
+        creature.brain.mv = 25.0
+    if 'attention' in args.wire:
+        creature.brain.enable_attention(seed)
+    if 'forward' in args.wire and cb is not None:
+        cb.inferior_olive.own_joints = not _no_angles   # nothing to compare a command with
+        _by_motor = world._model.jnt_qposadr[world._model.actuator_trnid[:world.n_actuators, 0]]
+    _autonomy, _rest = None, 0.0
+    if set(args.wire) & {'needs', 'sleep', 'self'}:
+        from src.brain.autonomy import Autonomy
+        _parts = [p for p in ('needs', 'sleep', 'self') if p in args.wire]
+        _autonomy = creature.brain.autonomy = Autonomy(creature.brain, args.timestep, args.wake_minutes, args.sleep_minutes, _parts)
+        if 'sleep' in _parts:
+            creature.brain.enable_sleep(int(creature.SNN_SUBSTEPS), float(args.timestep))
+        if 'self' in _parts:
+            from src.brain.gwt_bridge import GWTModule
+            creature.brain.gwt.register_module(GWTModule('self', creature.brain.gwt.config.n_neurons, str(creature.brain.device)))
+        print(f'  *** AUTONOMY: {", ".join(_parts)}; tired after about {args.wake_minutes:g} min, sleeps {args.sleep_minutes:g} min (#450) ***')
+    creature.snn.serotonin_ahp = 0.5 if 'serotonin' in args.wire else 0.0
+    creature.snn.golgi_current = 0.3 if 'golgi' in args.wire else 0.0
+    if 'hypotheses' in args.wire:
+        directed_learning.takes_suggestions = True
+    if 'skills' in args.wire:
+        creature.brain.skills.begin_skill('walk', 'the first gait')
+        _walk_now, _walk_before = 0.0, 0.0
+    if 'others' in args.wire:
+        creature.brain.enable_tom()
 
     # Increment b (#208): buffered IMU coordination reward (flag-gated, default OFF).
     # Rolling ~2000-step buffer of acc_x + pitch_rate; every _COORD_K steps the gait-band
@@ -2697,7 +3071,73 @@ def main():
             _dash_on = False
             print(f'  \u26a0 Live dashboard disabled ({_dash_e}); run continues normally')
 
+    # Control group (#376): after building, resuming and all init options, before step one.
+    if args.freeze_weights:
+        creature.snn.freeze_weights()
+        if cb:
+            cb.freeze_weights()
+        print('  Weights: FROZEN (--freeze-weights): SNN, cerebellum, no synapse growth')
+    _snn_crc_start = creature.snn.weights_checksum()
+    _cb_crc_start = cb.weights_checksum() if cb else 0
+
+    _course_integral = CourseIntegral(args.course_integral) if args.course_integral else None
+    _course_command, _course_hold = 0.0, False
+    _obstacles = _avoid_zone = None
+    _avoid_steer = _avoid_reflex = 0.0
+    if args.obstacle_course:
+        from src.body.obstacle_course import ObstacleCourse
+        _obstacles = ObstacleCourse(world._model, world._data, args.timestep, *args.obstacle_course,
+                                    'random' if args.avoid == 'random' else 'paired', seed)
+        if args.avoid in ('learn', 'random'):
+            if not cb:
+                raise SystemExit(f'--avoid {args.avoid} needs the cerebellum')
+            from src.brain.avoidance_zone import AvoidanceZone
+            _avoid_zone = AvoidanceZone(len(creature.snn.populations['granule_cells']), args.timestep, seed,
+                                        args.avoid_lr, args.avoid_gain, args.avoid_olive)
+            _avoid_crc = _avoid_zone.checksum()
+        print(f'  *** OBSTACLE COURSE: {args.obstacle_course[0]} approaches to learn, '
+              f'{args.obstacle_course[1]} to test, avoidance {args.avoid} (#434) ***')
+    _yard, _centres = args.yard or None, None
+    _centre_steer, _centre_amp, _centre_action, _centre_ball = 0.0, 1.0, 'walk', 0.0
+    _CENTRE_GAIT = {'walk': 'trF', 'turn': 'vtF', 'back': 'bkF', 'stay': 'trF'}
+    if _yard:
+        if not isinstance(_yard, Yard):
+            raise SystemExit('--yard needs an external scene, for example --creature-name bittle')
+        _yard.attach(world._model, world._data, args.timestep)
+        if sensory_env:                       # the nose of the drives smells the yard, nothing else
+            from src.body.sensory_environment import ScentSource
+            sensory_env._scents = [ScentSource(position=np.array([x, y, 0.0]), radius=0.18, name=n, fixed=True)
+                                   for n, (k, x, y) in _yard.things.items() if k == 'scent']
+        print(f'  *** PLAY YARD: {len(_yard.boxes)} boxes, {len(_yard.things)} things (#440) ***')
+    if args.centres == 'on':
+        if not _use_opencat_gait:
+            raise SystemExit('--centres on needs the OpenCat gaits (Bittle, --neural-cpg)')
+        from src.brain.action_centres import ActionCentres
+        _without = [p for p in args.centres_without.split(',') if p]
+        _memory = None
+        if args.centres_memory is not None:
+            from src.brain.place_memory import PlaceMemory
+            _memory = PlaceMemory()
+        _centres = ActionCentres(args.timestep, seed, _without, _memory)
+        if args.centres_memory and os.path.exists(args.centres_memory):
+            _memory.load(args.centres_memory, _centres)
+            print(f'  *** PLACE MEMORY: {len(_memory.known)} things of a former life, {args.centres_memory} (#445) ***')
+        elif _memory:
+            print('  *** PLACE MEMORY: on, nothing known yet (#445) ***')
+        print('  *** ACTION CENTRES: target map and selection on'
+              + (f', without {", ".join(_without)}' if _without else '') + ' (#440) ***')
+
     for step in range(start_step, total_steps):
+        if args.freeze_weights_at and step == args.freeze_weights_at:
+            creature.snn.freeze_weights()
+            if cb:
+                cb.freeze_weights()
+            if _course_integral:
+                _course_integral.held = True
+            print(f'  Weights: FROZEN from step {step} on (--freeze-weights-at)')
+        if args.servo_gain_until and step == args.servo_gain_until:
+            print(f'  *** SERVO GAIN: {restore_servo_gain(creature.world._model, args._interventions)} '
+                  f'servos back to full strength at step {step} ***')
         t_step = time.perf_counter()
         _tp0 = t_step  # profile marker
         sensor_data = {}
@@ -2922,6 +3362,8 @@ def main():
         if args.leg_damage and _leg_damage_at_step > 0 and not _leg_damage_applied and step >= _leg_damage_at_step:
             n_act = world.n_actuators
             leg_map = {'FL': 0, 'FR': 1, 'RL': 2, 'RR': 3}
+            if 'limbs' in args.wire and n_act == 8:         # actuators of the Bittle: RF LF RR LR
+                leg_map = {'FR': 0, 'FL': 1, 'RR': 2, 'RL': 3}
             leg_id = leg_map.get(args.leg_damage.upper())
             if leg_id is not None:
                 jpleg = n_act // 4
@@ -2963,11 +3405,17 @@ def main():
         sensor_data['forward_velocity'] = vel_mps
         sensor_data['step'] = step
         sensor_data['standing_height'] = standing_h
+        if args.honest_body:                            # as on the bridge
+            sensor_data['height'], sensor_data['velocity'] = standing_h, np.zeros(3)
 
         # Efferenzkopie: joint positions + last motor commands for forward model
         n_act = world.n_actuators
-        sensor_data['joint_positions'] = world._data.qpos[7:7+n_act].copy()
+        if not _no_angles:
+            sensor_data['joint_positions'] = world._data.qpos[7:7+n_act].copy()
         sensor_data['motor_commands'] = getattr(creature, '_last_controls', np.zeros(n_act))
+        if 'forward' in args.wire and not _no_angles:
+            sensor_data['joint_angles_by_motor'] = world._data.qpos[_by_motor].copy()
+            sensor_data['joint_targets'] = world._data.ctrl[:n_act].copy()
 
         # --- Stuck detection update (observation only; Decision #203) ------------
         # Label = gait commanded but NO NET PROGRESS over the window. Instantaneous
@@ -3085,10 +3533,17 @@ def main():
         # Gait quality: record joint positions + height + foot contacts every step
         _gait_joints = world._data.qpos[7:7+n_act].copy() if len(world._data.qpos) > 7+n_act else np.zeros(n_act)
         _gait_feet = foot_sensor.contacts.copy() if hasattr(foot_sensor, 'contacts') else None
-        gait_analyzer.update(_gait_joints, height, _gait_feet)
+        if _legs and 'limbs' in args.wire:              # the analysis expects yaw, hip, knee per leg
+            _gait_joints = np.zeros(12)
+            _gait_joints[[1, 2, 4, 5, 7, 8, 10, 11]] = world._data.ctrl[_legs] if _no_angles else world._data.qpos[_leg_qpos]
+            if args.hardware_sensors:                   # no sensor for the feet
+                _gait_feet = None
+        gait_analyzer.update(_gait_joints, standing_h if _legs and 'limbs' in args.wire and args.hardware_sensors else height, _gait_feet)     # nor for the height
         # Periodic analysis (every analysis_interval steps)
         if step % gait_cfg.analysis_interval == 0 and step > 0:
             gait_analyzer.analyze()
+            if _no_angles:                            # what the legs do is felt by the inertial sensor alone: rhythm (#208) and posture
+                gait_analyzer.feel(_coord_concentration / 0.1, float(upright))
             _gq = gait_analyzer.stats()
             gait_analyzer._cached_gq = _gq.get('gait_quality', 0.5)
             gait_analyzer._cached_per = _gq.get('gait_periodicity', 0.0)
@@ -3100,10 +3555,14 @@ def main():
         if _ba_cmds is None:
             _ba_cmds = np.zeros(n_act)
         _ba_joints = world._data.qpos[7:7+n_act].copy() if len(world._data.qpos) > 7+n_act else np.zeros(n_act)
+        if _legs and 'limbs' in args.wire:
+            _ba_cmds, _ba_joints = world._data.ctrl[_legs].copy(), world._data.qpos[_leg_qpos].copy()
         if _ba_enabled:
             body_awareness.update(_ba_cmds, _ba_joints)
         # Check for limb state changes and auto-disconnect dead oscillators
         for evt in (body_awareness.get_events() if _ba_enabled else []):
+            if 'limbs' in args.wire:
+                print(f'  [BODY] {evt["limb"]} is {evt["new_status"]} at step {step} (follows its commands to {evt["responsiveness"]:.2f})')
             if evt['new_status'] == 'dead' and _is_mogli:
                 leg_map = {'FL': 0, 'FR': 1, 'RL': 2, 'RR': 3}
                 dead_idx = leg_map.get(evt['limb'])
@@ -3553,21 +4012,9 @@ def main():
                 # Negative DA burst: "you missed the ball" — weakens recent synapses
                 if hasattr(creature, 'brain') and creature.brain:
                     creature.brain.snn.set_neuromodulator('da', 0.0)
-                    # Dream consolidation between episodes (biology: sleep replay)
-                    # The puppy rests, its hippocampus replays the approach,
-                    # strengthens patterns that led to reward, prunes the rest.
-                    if hasattr(creature.brain, 'dream_engine'):
-                        try:
-                            creature.brain.dream_engine.dream_step(
-                                creature.brain.snn, n_steps=10)
-                        except Exception:
-                            pass  # Dream mode may not be fully connected yet
                     # Synaptogenesis: consolidate patterns from this episode
                     if hasattr(creature.brain, 'synaptogenesis'):
-                        try:
-                            creature.brain.synaptogenesis.consolidate()
-                        except Exception:
-                            pass  # May fail if buffer empty
+                        creature.brain.synaptogenesis.consolidate()
                 prev_ball_dist = None  # Reset tracking
                 print(f'  [BALL EPISODE #{ball_episode_count} at step {step} — bd>{8.0:.0f}m, resetting]')
 
@@ -3905,19 +4352,10 @@ def main():
                 if cb:
                     cb.reset_episode()
                 body_awareness.reset_after_physics_reset()  # v0.7.0: prevent false positives
-                # Dream consolidation: replay obstacle approach patterns
+                # Synaptogenesis: consolidate patterns from this episode
                 if hasattr(creature, 'brain') and creature.brain:
-                    if hasattr(creature.brain, 'dream_engine'):
-                        try:
-                            creature.brain.dream_engine.dream_step(
-                                creature.brain.snn, n_steps=10)
-                        except Exception:
-                            pass
                     if hasattr(creature.brain, 'synaptogenesis'):
-                        try:
-                            creature.brain.synaptogenesis.consolidate()
-                        except Exception:
-                            pass
+                        creature.brain.synaptogenesis.consolidate()
 
         # Debug: show obstacle distance for first few steps
         # (uncomment for debugging: print(f'  [DBG step {step}] obs_dist=...'))
@@ -3936,10 +4374,26 @@ def main():
         # PREVIOUS step's intrinsic reward (which is 0.0 on step 0 — safe).
         _prev_intrinsic = creature.brain._intrinsic_reward if creature.brain else 0.0
         _blend = args.reward_blend
-        learning_signal = _blend * reward + (1.0 - _blend) * _prev_intrinsic
+        # 29.11.2026: goal-directed heading reward (--heading-reward, #360).
+        _hr = 0.0
+        if getattr(args, 'heading_reward', 0.0) != 0.0 and step >= int(args.heading_reward_start):
+            _hr_eul = sensor_data.get('orientation_euler', None)
+            _hr_w = sensor_data.get('angular_velocity', None)
+            if _hr_eul is not None and len(_hr_eul) > 2 and _hr_w is not None and len(_hr_w) > 2:
+                _hr_yaw = float(_hr_eul[2])
+                if getattr(args, '_heading_goal', None) is None:
+                    args._heading_goal = _hr_yaw
+                    args._hr_rng = np.random.default_rng(int(getattr(args, 'seed', 0) or 0) + 7919)
+                _hr_e = (_hr_yaw - args._heading_goal + np.pi) % (2.0 * np.pi) - np.pi
+                _hr = -float(args.heading_reward) * float(_hr_e) * float(_hr_w[2])
+                if args.heading_reward_sham:
+                    _hr *= float(args._hr_rng.choice([-1.0, 1.0]))
+        learning_signal = _blend * reward + (1.0 - _blend) * _prev_intrinsic + _hr
 
         # DA signal: derived from learning_signal, not raw external reward
         da_signal = np.clip(learning_signal / 10.0, 0.05, 1.0)
+        if 'neuromod' in args.wire:                    # tonic level from the loop, phasic part from the brain
+            da_signal = min(1.0, da_signal + creature.brain.phasic['da'])
         creature.snn.neuromod_levels['da'] = float(da_signal)
 
         reflex_cmd = reflexes.compute(sensor_data, is_fallen, sim_dt=args.timestep)
@@ -3966,6 +4420,8 @@ def main():
             drv = prev_brain.get('drives', {}) if prev_brain else {}
             expl_drive = drv.get('exploration', 0.3)
             boredom = prev_brain.get('boredom', 0.0) if prev_brain else 0.0
+            if 'boredom' in args.wire:                 # the key above is never delivered
+                boredom = creature.brain.curiosity.get_neuromodulator_signals()['boredom']
             ne_base = 0.25
             ne_curiosity = cur_reward_b * 0.3
             ne_boredom = min(boredom, 1.0) * 0.2
@@ -3983,11 +4439,29 @@ def main():
                 ne_level += arousal_osc * 0.15   # gentle NE boost from oscillator
                 tonic += arousal_osc * 0.03      # gentle tonic boost from oscillator
 
+            if 'neuromod' in args.wire:
+                ne_level += creature.brain.phasic['ne']
             creature.snn.set_neuromodulator('ne', min(0.8, ne_level))
             creature.snn._hidden_tonic_current = tonic
 
         if cb:
+            if args.cb_course:                # what the last step commanded, see below
+                sensor_data['course_command'] = _course_command
+                sensor_data['course_hold'] = _course_hold
             cb.update(creature, sensor_data)
+
+        if _obstacles:
+            if _obstacles.done:
+                print(f'  Obstacle course finished at step {step}')
+                break
+            _range = world._read_rangefinder()
+            _lesson, _avoid_reflex = _obstacles.step(_range, _avoid_steer, bool(is_fallen))
+            if _avoid_zone:
+                if _obstacles.testing and not _avoid_zone.frozen:
+                    _avoid_zone.frozen, _avoid_held = True, _avoid_zone.checksum()
+                _avoid_steer = _avoid_zone.update(cb._grc_ema.detach().cpu().numpy(), _lesson, bool(is_fallen))
+            elif args.avoid == 'fixed':
+                _avoid_steer = _obstacles.REFLEX_STEER if _range < _obstacles.NEAR_M else 0.0
 
         ne_lvl = creature.snn.neuromod_levels.get('ne', 0.2)
 
@@ -4018,6 +4492,53 @@ def main():
             current_amp_scale = 1.0
             current_behavior = 'walk'
 
+        if _yard:
+            _yard.step(_centres.target if _centres else None, _centre_action if _centres else current_behavior)
+        if _centres:
+            _things = _yard.senses() if _yard and _centres.due else []
+            if _centres.due:
+                _moving = [_d for _, _k, _, _d in _things if _k == 'moving']
+                _centre_ball = max(0.0, 1.0 - min(_moving) / 1.5) if _moving else 0.0
+            creature._ball_salience = _centre_ball
+            _dr = brain_result.get('drives', {})
+            _busy = bool(is_fallen) or getattr(creature, '_oc_recovery_step', 0) or getattr(creature, '_oc_stand_hold', 0)
+            if 'tempo' in args.wire:                       # where to is up to the centres, how fast to the planner
+                _centres.pace = float(np.clip(current_freq_scale, 0.6, 1.2))
+            if _autonomy and _autonomy.asleep and not is_fallen:      # it wants nothing and nothing hurts (#455)
+                _centre_action, _centre_steer = _centres.rest(float(sensor_data['angular_velocity'][2]))
+            else:
+                _centre_action, _centre_steer = _centres.step(
+                    _things, world._read_rangefinder(), float(sensor_data['angular_velocity'][2]),
+                    float(_dr.get('exploration', 0.0)), float(_dr.get('play', 0.0)), bool(_busy))
+            if _experience and _centres.n % _centres.every == 0:
+                _experience.watch(_centres, step, lambda: {
+                    'gait_quality': getattr(gait_analyzer, '_cached_gq', 0.5), 'steering_offset': float(_centre_steer),
+                    'heading_error': abs(float((_centres.heading - _centres.yaw + np.pi) % (2 * np.pi) - np.pi)),
+                    'upright': float(upright), 'velocity': float(vel_mps), 'cpg_weight': float(gate.cpg_weight),
+                    'actor_competence': float(gate.actor_competence)})
+            if args.centres_memory and (step + 1) % 5000 == 0:
+                _centres.memory.save(args.centres_memory, _centres)
+            if not _busy and spinal_cpg.gait_name != _CENTRE_GAIT[_centre_action]:
+                spinal_cpg.set_gait(_CENTRE_GAIT[_centre_action])      # keeps the phase
+            creature._vel_dir = -1.0 if _centre_action == 'back' else 1.0
+            if args.whole:                                 # steps on the spot carry nowhere, small ones less far
+                creature._vel_dir = {'walk': 1.0, 'back': -1.0}.get(_centre_action, 0.0) * _centre_amp * (1.0 - _rest)
+            _centre_amp += ((0.0 if _centre_action == 'stay' else 1.0) - _centre_amp) * 0.01
+            current_freq_scale, current_amp_scale = _centres.pace, _centre_amp
+            current_behavior = {'back': 'retreat', 'stay': 'investigate'}.get(_centre_action, _centre_action)
+
+        if _autonomy:
+            _stuck_n = int(getattr(creature, '_blk_fired', 0))
+            _autonomy.step(is_fallen, _stuck_n > getattr(_autonomy, 'stuck_n', _stuck_n), abs(vel_mps) / 0.05, spatial_map.get_explored_ratio)
+            _autonomy.stuck_n = _stuck_n
+            _rest += (float(_autonomy.asleep) - _rest) * 0.01          # the body lies still while it sleeps
+            current_amp_scale *= 1.0 - _rest
+            if _autonomy.asleep:
+                current_behavior = 'rest'
+        if 'planner' in args.wire:
+            creature.brain.loop_behavior = current_behavior
+        creature.brain.phasic = {'da': 0.0, 'ne': 0.0}
+
         # Motor babbling: set per-leg noise when neonatal behavior active
         # Biology: fidgety movements (Prechtl 1997) create asymmetric
         # limb activity that shifts CoM → vestibular calibration signal.
@@ -4030,7 +4551,9 @@ def main():
         terrain_corr = terrain_reflex.compute(sensor_data)
         tr_freq = terrain_reflex.freq_scale
         tr_amp = terrain_reflex.amp_scale
-        if _disable_reflexes:
+        if _disable_reflexes and 'slopes' in args.wire:
+            terrain_corr = _bittle.from_leg_order(terrain_corr)
+        elif _disable_reflexes:
             terrain_corr = np.zeros_like(terrain_corr)
             tr_freq = 1.0
             tr_amp = 1.0
@@ -4399,6 +4922,29 @@ def main():
         if getattr(args, 'steering_constant', 0.0) != 0.0:
             _cpg_steering += float(args.steering_constant)
 
+        # 29.11.2026 (logbook #363): learned steering from the cerebellar
+        # course zone. cb.update() ran earlier in this step. Default off.
+        _cb_course_steer = 0.0
+        if cb is not None and getattr(args, 'cb_course', False):
+            if args.steering_mode == 'stride':
+                # Only forward gaits are steered by stride length, and only there the zone has
+                # learned anything. Its own part is not deliberate, so it is not in the command.
+                _course_hold = bool(is_fallen) or str(spinal_cpg.gait_name or '').startswith(('bk', 'vt'))
+            if not _course_hold:
+                _cb_course_steer = float(cb.get_course_steer())
+            _lim = lambda v: max(-0.6, min(0.6, v))
+            _course_command = _lim(_cpg_steering + _cb_course_steer) - _lim(_cb_course_steer)
+            _cpg_steering += _cb_course_steer
+        if _obstacles:
+            _cpg_steering += _avoid_reflex or _avoid_steer
+        if _centres:                          # one decides: smell reflex and curiosity push are in the map
+            _cpg_steering = _centre_steer + _cb_course_steer
+        if _autonomy:
+            _cpg_steering *= 1.0 - _rest
+        if _course_integral:
+            _cpg_steering += _course_integral.update(
+                float(sensor_data['angular_velocity'][2]), float(args.timestep))
+
         # Vestibulospinal reflex (Issue #122): extract yaw rate from IMU
         # sensor_data['angular_velocity'] = [wx, wy, wz] in rad/s
         # wz > 0 = turning left (counterclockwise from above)
@@ -4490,8 +5036,8 @@ def main():
             cpg_cmd = spinal_cpg.compute(**_cpg_kwargs)
 
         # Apply leg damage: zero actuators for disabled leg
-        for _dj in _damaged_actuators:
-            if _dj < len(cpg_cmd):
+        for _dj in _damaged_actuators:           # --wire limbs: the servo is dead, but the brain goes on asking
+            if _dj < len(cpg_cmd) and 'limbs' not in args.wire:
                 cpg_cmd[_dj] = 0.0
 
         # Creature-specific CPG output remapping (e.g. Bittle 12->8 with axis inversion)
@@ -4574,6 +5120,9 @@ def main():
                 'limb_dead': body_awareness.get_dead_limbs(),
                 'limb_degraded': body_awareness.get_degraded_limbs(),
                 'ball_salience': getattr(creature, '_ball_salience', 0.0),
+                **({'others': getattr(world, 'others', [])} if 'others' in args.wire else {}),
+                **({'obstacle_distance': sensor_data.get('obstacle_distance', -1.0)} if set(args.wire) & {'distance', 'sleep'} else {}),
+                **({'own_speed': vel_mps} if 'body' in args.wire else {}),
                 'spatial_x': spatial_map.position[0],
                 'spatial_y': spatial_map.position[1],
                 'spatial_explored': spatial_map.get_explored_ratio(),
@@ -4692,6 +5241,24 @@ def main():
                 obstacle_distance=sensor_data.get('obstacle_distance', -1.0),
                 cpg=spinal_cpg,
             )
+            if 'hypotheses' in args.wire and _dl_result['adaptation'] is not None:
+                _done = _dl_result['adaptation']
+                for _hyp in hypothesis_generator.hypotheses:
+                    if not _hyp.tested and _hyp.description == _done.hypothesis:
+                        hypothesis_generator.record_result(_hyp, _done.improvement, _done.successful)
+
+        if 'skills' in args.wire and not creature.brain.skills.held:
+            # mastered: goes well (mean of about 5 s) and has not become better within the last 20 s
+            _walk_now += args.timestep / 5.0 * (getattr(gait_analyzer, '_cached_gq', 0.0) - _walk_now)
+        if 'skills' in args.wire and not creature.brain.skills.held and step % int(20.0 / args.timestep) == 0 and step:
+            _mastered = gate.actor_competence >= 0.95 and _walk_now >= 0.5 and _walk_now - _walk_before < 0.02
+            _walk_before = _walk_now
+        else:
+            _mastered = False
+        if _mastered:
+            print(f'  *** WIRE skills: walking is mastered at step {step}, it is kept from now on (#447) ***')
+            creature.brain.skills.freeze_skill('walk', float(gait_analyzer._cached_gq), 'gait_quality')
+            creature.brain.skills.hold('walk')
 
         # Memory management: periodic GC to clean up Python object cycles.
         if step % 5000 == 0 and step > 0:
@@ -4789,12 +5356,17 @@ def main():
                     print(f'  [STRATEGY] {_adj.parameter}: {_adj.old_value:.1f} → {_adj.new_value:.1f} ({_adj.reason})')
                 for _hyp in hypothesis_generator.get_pending():
                     print(f'  [HYPOTHESIS] {_hyp.description} (param={_hyp.parameter} val={_hyp.value:.2f})')
+                    if 'hypotheses' in args.wire:
+                        directed_learning.suggest(_hyp.description, {'frequency': 'freq_scale', 'amplitude': 'amp_scale'}[_hyp.parameter],
+                                                  _hyp.value, _hyp.confidence)
 
             # Apply adapted parameters back to RT state machine
             _RT_RUN_DURATION_BASE = strategy_adapter.get_rt_run_duration()
             _RT_TUMBLE_DURATION = strategy_adapter.get_rt_tumble_duration()
 
             # Phase C: curiosity modulates RT on top of strategy
+            if _experience and _centres:
+                _experience.adapt(_centres)
             _curiosity_mods = curiosity_explorer.get_rt_modulation()
             _RT_RUN_DURATION_BASE = int(_RT_RUN_DURATION_BASE * _curiosity_mods['rt_run_scale'])
             _RT_TUMBLE_DURATION = max(6, int(_RT_TUMBLE_DURATION * _curiosity_mods['rt_tumble_scale']))
@@ -4832,6 +5404,31 @@ def main():
                 extra_creature = dict(step=step, x=float(qpos[0]), y=float(qpos[1]))
                 _o_eul = sensor_data.get('orientation_euler', None)
                 extra_creature['yaw'] = float(_o_eul[2]) if _o_eul is not None and len(_o_eul) > 2 else 0.0
+                if getattr(args, 'heading_reward', 0.0) != 0.0:
+                    extra_creature['heading_reward'] = float(_hr)
+                if cb is not None and getattr(args, 'cb_course', False):
+                    extra_creature['cb_course_steer'] = float(_cb_course_steer)
+                    extra_creature['cb_course_err'] = float(cb.stats.get('course_err', 0.0))
+                    extra_creature['course_command'] = float(_course_command)
+                    extra_creature['course_hold'] = int(_course_hold)
+                if _obstacles:
+                    extra_creature['avoid_steer'] = float(_avoid_steer)
+                    extra_creature['avoid_reflex'] = float(_avoid_reflex)
+                    extra_creature['avoid_trial'] = int(_obstacles.trial)
+                if _centres:
+                    extra_creature['centre_action'] = str(_centre_action)
+                    extra_creature['centre_target'] = str(_centres.target or '')
+                    extra_creature['centre_fear'] = float(_centres.fear)
+                    extra_creature['centre_pains'] = int(_centres.pains)
+                    extra_creature['centre_map'] = [round(float(v), 3) for v in _centres.map]
+                    if _centres.memory:
+                        extra_creature.update(_centres.memory.report(_centres))
+                if _autonomy:
+                    _au = _autonomy.state()
+                    extra_creature.update(auto_phase=_au['phase'], auto_goal=_au['goal'], auto_sleeps=_au['sleeps'],
+                                          **{'need_' + k: v for k, v in _au['needs'].items()})
+                if _course_integral:
+                    extra_creature['course_integral'] = float(_course_integral.steer)
                 extra_creature['obstacle_distance'] = float(
                     sensor_data.get('obstacle_distance', -1.0))
                 # The learning signal, and what it is made of, in EVERY light frame.
@@ -4906,8 +5503,17 @@ def main():
                 recorder.record_creature(joint_positions=qpos.copy(), joint_velocities=world._data.qvel.copy(),
                     center_of_mass=qpos[:3].copy(), heading=float(qpos[3]), speed=vel_mps, **extra_creature)
             except Exception as e:
-                if step < 100:  # Only warn on first few failures
-                    print(f'  ⚠ FLOG creature write failed at step {step}: {e}')
+                # visible for the whole run, not only at its start (#394, #405)
+                main._flog_creature_errors = getattr(main, '_flog_creature_errors', 0) + 1
+                if main._flog_creature_errors == 1:
+                    import traceback
+                    print(f'  FLOG creature frame failed at step {step}: {type(e).__name__}: {e} (counted from now on)')
+                    traceback.print_exc()
+
+        if creature.snn._weights_frozen and step % log_every == 0:
+            creature.snn.verify_frozen_weights()
+            if cb:
+                cb.verify_frozen_weights()
 
         if recorder and step % log_every == 0 and step > 0:
             try:
@@ -4963,6 +5569,8 @@ def main():
                         'correction_mag': s.get('correction_magnitude', 0.0),
                         'dcn_activity': s.get('dcn_activity', 0.0),
                         'snn_mix': cb.get_snn_mix(), 'pkc_calcium': s.get('pkc_calcium', 0.0)})
+                    # Real per-cell cerebellar state (Purkinje layer, DCN, corrections).
+                    flog_data.update(cb.export_cell_state())
                     # Forward model stats
                     fm = cb.inferior_olive.get_forward_model_stats()
                     flog_data.update({
@@ -5098,13 +5706,13 @@ def main():
                 flog_data['proprio_delta'] = brain_result.get('proprioceptive_delta', 0.0)
                 flog_data['body_anomaly_ema'] = brain_result.get('body_anomaly_ema', 0.0)
                 flog_data['learning_signal'] = learning_signal
-                # Substrat-Gesundheit (Logbuch #214, 25.07.2026). Feuerraten wurden
-                # bisher NIRGENDS geloggt -- ein Netz mit 30-74 % stummen Neuronen
-                # blieb ueber saemtliche Laeufe unsichtbar, waehrend am Lernsignal
-                # gearbeitet wurde. R-STDP braucht Koinzidenz, Koinzidenz braucht
-                # Spikes. snn_rate_window mitloggen: das Zaehlfenster wird nach jedem
-                # Homoeostase-Intervall genullt, bei kleinem Fenster sind die Raten
-                # Rauschen und duerfen nicht ausgewertet werden.
+                # Health of the substrate (Logbook #214, 25.07.2026). Firing rates had
+                # not been logged anywhere -- a network with 30-74 % silent neurons
+                # stayed invisible over all runs while work went into the learning
+                # signal. R-STDP needs coincidence, coincidence needs
+                # spikes. snn_rate_window is logged, too: the counting window is reset after
+                # every homeostasis interval, and with a short window the rates are
+                # noise and must not be evaluated.
                 try:
                     flog_data.update(creature.snn.get_health())
                 except AttributeError:
@@ -5300,13 +5908,38 @@ def main():
                             # collides with record_training's spikes= param, which
                             # down-samples to 200 and breaks the population layout.
                             flog_data['spike_raster'] = np.concatenate(_parts).tolist()
-                except Exception:
-                    pass
+                            # Incoming SNN synapses per raster population, so a viewer can
+                            # mark rows of neurons that receive no input at all.
+                            _wi = getattr(creature.snn, '_weight_indices', None)
+                            if _wi is not None:
+                                _key = int(_wi.shape[1])
+                                if getattr(creature, '_pop_syn_key', None) != _key:
+                                    import torch as _t
+                                    _post = _wi[1].long()
+                                    creature._pop_syn_cache = {
+                                        _pn: int(_t.isin(_post, _t.as_tensor(list(_pops.get(_pn, [])),
+                                             dtype=_t.long, device=_post.device)).sum())
+                                        for _pn in _order if len(_pops.get(_pn, []))}
+                                    creature._pop_syn_key = _key
+                                flog_data['pop_synapses_in'] = creature._pop_syn_cache
+                except Exception as _e:
+                    # visible, not swallowed (rule "real or not at all", #394)
+                    main._flog_raster_errors = getattr(main, '_flog_raster_errors', 0) + 1
+                    if main._flog_raster_errors == 1:
+                        import traceback as _tb
+                        print(f'  FLOG spike_raster/pop_synapses_in failed: {type(_e).__name__}: {_e} (counted from now on)')
+                        _tb.print_exc()
+                    flog_data['flog_raster_errors'] = main._flog_raster_errors
                 # Mogli Oscillator stats (per-leg phase, firing rates, coupling)
                 if hasattr(spinal_cpg, 'oscillators'):
                     mogli_stats = spinal_cpg.get_stats()
                     for mk, mv in mogli_stats.items():
                         flog_data[f'mogli_{mk}'] = float(mv)
+                flog_data['weights_frozen'] = int(creature.snn._weights_frozen)
+                flog_data['snn_weights_crc'] = creature.snn.weights_checksum()
+                flog_data['cb_weights_crc'] = cb.weights_checksum() if cb else 0
+                if getattr(main, '_flog_creature_errors', 0):
+                    flog_data['flog_creature_errors'] = main._flog_creature_errors
                 recorder.record_training_stats(flog_data)
                 if _dash_push is not None:
                     try:
@@ -5493,7 +6126,9 @@ def main():
                  if float(getattr(cb.config, 'output_gain', 1.0)) != 1.0 else '')
               + (f'  highpass {getattr(cb.config, "output_highpass_steps", 0.0):g}'
                  if float(getattr(cb.config, 'output_highpass_steps', 0.0)) > 0.0 else '')
-              + ('  attitude-only' if getattr(cb.config, 'attitude_only', False) else ''))
+              + ('  attitude-only' if getattr(cb.config, 'attitude_only', False) else '')
+              + (f'  course-zone gain {getattr(cb.config, "course_gain", 1.0):g}'
+                 if getattr(cb.config, 'course_zone', False) else ''))
     else:
         print('  Cerebellum CF mapping: (no cerebellum)')
     _io_used = getattr(creature, '_snn_io', 'sim')
@@ -5516,6 +6151,31 @@ def main():
               + ''.join(f'  target_{k}={v:.3f}' for k, v in _sc_t.items()))
     else:
         print('  Synaptic scaling: off')
+    if creature.snn._weights_frozen:
+        creature.snn.verify_frozen_weights()
+        if cb:
+            cb.verify_frozen_weights()
+    if _obstacles:
+        print(f'  Obstacle course: {_obstacles.trial} of {_obstacles.total} approaches done'
+              + (f', avoidance zone {_avoid_crc} -> {_avoid_zone.checksum()}, held in the test: '
+                 f'{_avoid_zone.frozen and _avoid_held == _avoid_zone.checksum()}' if _avoid_zone else ''))
+    if _autonomy:
+        _au = _autonomy.state()
+        print(f'  Autonomy: {_au["sleeps"]} sleeps ({_au["woken"]} cut short), {_autonomy._actions_taken} goals, '
+              f'{_au["reflections"]} looks at itself, needs {_au["needs"]}')
+    if _centres:
+        print(f'  Action centres: {_centres.pains} painful meetings, fear of a close echo {_centres.fear:.2f}, '
+              f'{len(_centres.novelty)} things known')
+        if _centres.memory:
+            if args.centres_memory:
+                _centres.memory.save(args.centres_memory, _centres)
+            print('  Place memory: ' + _centres.memory.summary())
+    _crc_line = f'SNN {_snn_crc_start:08x} -> {creature.snn.weights_checksum():08x}'
+    if cb:
+        _crc_line += f'  cerebellum {_cb_crc_start:08x} -> {cb.weights_checksum():08x}'
+    _w_state = ('FROZEN, verified' if args.freeze_weights else
+                f'FROZEN from step {args.freeze_weights_at}, verified' if args.freeze_weights_at else 'learning')
+    print(f'  Weights: {_w_state}  checksum {_crc_line}')
     _mp_used = getattr(creature, '_snn_motor_path', 'off')
     if _hw_io_on:
         print('  SNN motor path: add  weight=1  (forced by --snn-io hardware, as on the bridge)')

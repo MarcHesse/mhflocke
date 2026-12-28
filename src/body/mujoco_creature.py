@@ -21,7 +21,11 @@ v0.5.1: Continuous topology scaling (Issue #142).
   - Hardware-matched sensor encoding (--hardware-sensors flag)
 """
 
-__version__ = "0.5.4"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.6"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.6 (24.12.2026): build(range_input=True) adds four SNN inputs for the ultrasonic
+#   distance (Logbook #432). Default off = unchanged.
+#   0.5.5 (23.12.2026): is_fallen() no longer reports a fall when reading the state
+#   fails; the error is raised (Logbook #394, #395).
 #   0.5.4 (10.10.2026): optional linear input encoding for --hardware-sensors
 #   (_input_encoding = 'linear'), default 'gauss' = unchanged. See
 #   _get_sensor_input_hardware() and scripts/probe_output_drive.py.
@@ -73,10 +77,10 @@ def rate_encode(value: float, n_neurons: int,
 def decode_motor_spikes(spike_counts: torch.Tensor, n_per_joint: int,
                         substeps: int) -> List[float]:
     """
-    Population Voting: Output-Spikes → Controls (-1..1).
+    Population voting: output spikes -> controls (-1..1).
     
-    Pro Gelenk: n_per_joint/2 "push" Neuronen + n_per_joint/2 "pull" Neuronen.
-    Control = (push_rate - pull_rate), normalisiert.
+    Per joint: n_per_joint/2 "push" neurons + n_per_joint/2 "pull" neurons.
+    Control = (push_rate - pull_rate), normalised.
     """
     controls = []
     half = max(1, n_per_joint // 2)
@@ -86,7 +90,7 @@ def decode_motor_spikes(spike_counts: torch.Tensor, n_per_joint: int,
         pull = spike_counts[j + half:j + n_per_joint].sum().item()
         total = push + pull
         if total > 0:
-            ctrl = (push - pull) / (substeps * half)  # Normalisiert auf ~-1..1
+            ctrl = (push - pull) / (substeps * half)  # normalised to about -1..1
         else:
             ctrl = 0.0
         controls.append(np.clip(ctrl, -1.0, 1.0))
@@ -326,13 +330,13 @@ def extract_imu_from_mujoco(qpos):
 # ================================================================
 
 class MuJoCoCreature:
-    """Kreatur mit SNN-Gehirn in MuJoCo-Welt."""
+    """Creature with an SNN brain in a MuJoCo world."""
 
-    # Anzahl SNN-Schritte pro Creature-Step
+    # SNN steps per creature step
     # 6 suffices for 2 propagation cycles (Relay->Hidden->Output = 3 steps)
     SNN_SUBSTEPS = 6
     
-    # Neuronen pro Sensor-Wert (Population Coding)
+    # neurons per sensor value (population coding)
     NEURONS_PER_SENSOR = 8
     
     # Neurons per motor joint (push/pull pairs)
@@ -346,11 +350,11 @@ class MuJoCoCreature:
                  creature_name: str = "creature"):
         """
         Args:
-            genome: Kreatur-Morphologie
-            snn: Fertig verdrahteter SNN-Controller
+            genome: morphology of the creature
+            snn: SNN controller, already wired
             world: MuJoCoWorld Instanz
-            body_name: Name des Root-Body in MuJoCo
-            creature_name: Prefix fuer MJCF-Namen
+            body_name: name of the root body in MuJoCo
+            creature_name: prefix of the MJCF names
         """
         self.genome = genome
         self.snn = snn
@@ -358,7 +362,7 @@ class MuJoCoCreature:
         self.body_name = body_name
         self.creature_name = creature_name
 
-        # Cognitive Brain (wird vom Builder gesetzt)
+        # cognitive brain (set by the builder)
         self.brain: Optional[CognitiveBrain] = None
 
         # Evolved plasticity rule (fallback when no CognitiveBrain)
@@ -410,7 +414,7 @@ class MuJoCoCreature:
         self._init_start_pos()
 
     def _count_sensor_channels(self) -> int:
-        """Zaehle Sensor-Kanaele aus MuJoCo Sensor-Data."""
+        """Counts the sensor channels of the MuJoCo sensor data."""
         # In hardware-matched mode, channel count comes from profile
         if self._hardware_sensors:
             return self._hardware_n_input
@@ -434,7 +438,7 @@ class MuJoCoCreature:
             pass
 
     def _extract_raw_sensors(self, data: dict) -> list:
-        """Extrahiert rohe Sensor-Werte fuer CognitiveBrain."""
+        """Extracts raw sensor values for CognitiveBrain."""
         if self._hardware_sensors:
             return self._extract_raw_sensors_hardware(data)
         values = []
@@ -456,12 +460,17 @@ class MuJoCoCreature:
         values.append(getattr(self, '_visual_target_distance', 0.0))
         return values
 
+    _honest_body = False             # --honest-body: no sense that the real robot lacks
+    _no_angles = False               # its servos report no position, only the own command is known (#454)
+
     def _extract_raw_sensors_hardware(self, data: dict) -> list:
         """Extract raw sensor values in hardware-matched layout for CognitiveBrain."""
         # Use the same 48-channel layout as the Pi Bridge
         n_act = self.world.n_actuators if hasattr(self.world, '_model') else 12
         joint_angles_rad = self.world._data.qpos[self._qpos_offset:self._qpos_offset+n_act] if hasattr(self.world, '_data') else np.zeros(n_act)
         
+        if self._no_angles:
+            joint_angles_rad = self.world._data.ctrl[:n_act].copy()
         # CPG phase from creature state
         cpg_cmd = getattr(self, '_cpg_cmd', None)
         if cpg_cmd is not None:
@@ -477,6 +486,9 @@ class MuJoCoCreature:
         sensory = encode_sensory_bittle(joint_angles_rad, cpg_phase_val, imu_data) \
             if n_act <= 8 else \
             encode_sensory_hardware_matched(joint_angles_rad, cpg_phase_val, imu_data)
+        if self.brain.sense_map is not None:          # --wire body: 0..1 over the way each joint can go
+            lo, hi = self.brain.joint_range
+            sensory[:n_act] = np.clip((joint_angles_rad - lo) / (hi - lo), 0.0, 1.0)
         return sensory.tolist()
 
     # ================================================================
@@ -500,11 +512,11 @@ class MuJoCoCreature:
         # Build sensor vector (all normalized to ~-1..1)
         sensor_values = []
         
-        # Position (normalisiert auf -10..10 Welt)
+        # position (normalised to a world of -10..10)
         pos = data['position']
         sensor_values.extend([pos[0] / 10, pos[1] / 10, pos[2] / 10])
         
-        # Velocity (normalisiert auf -5..5 m/s)
+        # Velocity (normalised to -5..5 m/s)
         vel = data['velocity']
         sensor_values.extend([vel[0] / 5, vel[1] / 5, vel[2] / 5])
         
@@ -521,7 +533,7 @@ class MuJoCoCreature:
         # Forward velocity (-5..5)
         sensor_values.append(data['forward_velocity'] / 5.0)
         
-        # Joint angles (normalisiert auf Joint-Limits)
+        # Joint angles (normalised to the joint limits)
         angles = data['joint_angles']
         for a in angles:
             sensor_values.append(np.clip(a / 2.0, -1, 1))
@@ -563,7 +575,7 @@ class MuJoCoCreature:
             if idx >= n:
                 break
 
-        # Tonischer Hintergrundstrom auf Hidden
+        # tonic background current on the hidden neurons
         tonic = getattr(self.snn, '_hidden_tonic_current', 0.02)
         if tonic > 0 and 'hidden' in self.snn.populations:
             hidden_ids = self.snn.populations['hidden']
@@ -692,6 +704,9 @@ class MuJoCoCreature:
             snn_input = encode_hardware_bittle(
                 self.snn, ctrl, float(cpg[0]), float(cpg[1]),
                 imu['pitch'], imu['roll'], imu['yaw'], tonic_default=0.0)
+        if getattr(self, '_range_first', None) is not None:
+            from src.brain.snn_io import add_range_channels
+            add_range_channels(snn_input, self._obstacle_distance, self._range_first)
         # 17.10.2026 (#341): constant current on motor_hidden so the R-STDP
         # pathway carries (measured: ~0.2 % activity without, ~1.5 % with 0.5).
         _mht = float(getattr(self, '_mh_tonic', 0.0))
@@ -743,10 +758,10 @@ class MuJoCoCreature:
 
     def think(self, sensor_input: torch.Tensor) -> torch.Tensor:
         """
-        SNN-Simulation: mehrere Substeps fuer Spike-Propagation.
+        SNN simulation: several substeps so that spikes can travel on.
         
         Returns:
-            Akkumulierte Output-Spikes (fuer Motor-Decoding)
+            accumulated output spikes (for the motor decoding)
         """
         n_out_start = self.n_input_neurons
         n_out_end = n_out_start + self.n_output_neurons
@@ -803,7 +818,7 @@ class MuJoCoCreature:
             snn_controls = decode_motor_spikes(
                 output_spikes, self.NEURONS_PER_MOTOR, self.SNN_SUBSTEPS)
 
-        # Pad/truncate auf Anzahl Actuatoren
+        # pad/truncate to the number of actuators
         n_act = self.world.n_actuators
         while len(snn_controls) < n_act:
             snn_controls.append(0.0)
@@ -994,7 +1009,7 @@ class MuJoCoCreature:
     def step(self, reward_signal: float = 0.0,
              extra_sensor_data: Optional[Dict] = None) -> dict:
         """
-        Vollstaendiger Sense-Think-Act Zyklus.
+        One complete sense-think-act cycle.
         """
         if self._start_position is None:
             self._init_start_pos()
@@ -1088,14 +1103,13 @@ class MuJoCoCreature:
         return float(np.sqrt(diff[0]**2 + diff[1]**2))
 
     def is_fallen(self) -> bool:
-        try:
-            height = float(self.world._data.qpos[2])
-            qw, qx, qy, qz = self.world._data.qpos[3:7]
-            upright = max(0, 1.0 - 2.0 * (qx*qx + qy*qy))
-            h_thresh = getattr(self, '_fallen_height_threshold', 0.08)
-            return height < h_thresh or upright < 0.3
-        except Exception:
-            return True
+        height = float(self.world._data.qpos[2])
+        qw, qx, qy, qz = self.world._data.qpos[3:7]
+        upright = max(0, 1.0 - 2.0 * (qx*qx + qy*qy))
+        h_thresh = getattr(self, '_fallen_height_threshold', 0.08)
+        if self._honest_body:                          # how high it stands the robot cannot feel
+            return upright < 0.3
+        return height < h_thresh or upright < 0.3
 
     def get_energy_spent(self) -> float:
         return self._energy_spent
@@ -1195,17 +1209,18 @@ class MuJoCoCreatureBuilder:
               profile: dict = None,
               izh_cerebellum: bool = True,
               protect_cerebellum: bool = True,
-              bilateral_symmetry: bool = True) -> 'MuJoCoCreature':
+              bilateral_symmetry: bool = True,
+              range_input: bool = False) -> 'MuJoCoCreature':
         """
-        Baut eine MuJoCo-Kreatur aus Genome (oder fertigem XML).
+        Builds a MuJoCo creature from a genome (or finished XML).
         
         Args:
-            genome: Kreatur-Morphologie
-            world: MuJoCoWorld (wird erstellt wenn None)
-            n_hidden_neurons: Anzahl Hidden-Neuronen im SNN
-            device: 'cpu' oder 'cuda'
-            creature_name: Name-Prefix
-            xml_path: Pfad zu fertigem MJCF XML
+            genome: morphology of the creature
+            world: MuJoCoWorld (created if None)
+            n_hidden_neurons: number of hidden neurons in the SNN
+            device: 'cpu' or 'cuda'
+            creature_name: prefix of the name
+            xml_path: path of a finished MJCF XML
             xml_string: XML as string
             hardware_sensors: Use hardware-matched sensor encoding (Bridge v2.5 layout)
             no_vision: Disable visual heading/distance channels
@@ -1219,7 +1234,7 @@ class MuJoCoCreatureBuilder:
                      overrides n_hidden_neurons with profile['snn']['n_hidden'].
             
         Returns:
-            MuJoCoCreature mit verdrahtetem SNN
+            MuJoCoCreature with a wired SNN
         """
         from src.body.mujoco_world import MuJoCoWorld
         from src.body.mjcf_generator import MJCFGenerator
@@ -1230,8 +1245,9 @@ class MuJoCoCreatureBuilder:
             n_hidden_neurons = snn_profile['n_hidden']
         profile_n_input = snn_profile.get('n_input', None)
         profile_n_output = snn_profile.get('n_output', None)
+        _range_first = profile_n_input
 
-        # 1. MuJoCo Welt
+        # 1. MuJoCo world
         if world is None:
             world = MuJoCoWorld(render=False)
 
@@ -1258,6 +1274,9 @@ class MuJoCoCreatureBuilder:
             # Hardware mode with profile: n_input from profile (e.g. 48 for Freenove)
             n_input = profile_n_input
             n_sensor_channels = n_input  # 1:1, no population coding expansion
+            if range_input:                 # extra SNN inputs, the raw sensor vector stays as it is
+                from src.brain.snn_io import RANGE_CENTRES_M
+                n_input += len(RANGE_CENTRES_M)
         elif hardware_sensors:
             # Hardware mode without profile: compute from creature
             n_sensor_channels = 48  # default Freenove layout
@@ -1562,6 +1581,7 @@ class MuJoCoCreatureBuilder:
         creature._n_sensor_channels = n_sensor_channels if hardware_sensors else creature._count_sensor_channels()
         creature.n_input_neurons = n_input
         creature.n_output_neurons = n_output
+        creature._range_first = _range_first if range_input else None
         # Adjust NEURONS_PER_MOTOR when profile overrides n_output
         if profile_n_output is not None and world.n_actuators > 0:
             creature.NEURONS_PER_MOTOR = max(1, n_output // world.n_actuators)

@@ -2,6 +2,132 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.4 — Loose ends connected, targets of its own, and a new reference (2026-12-28)
+
+Many modules of this project computed something that no other part read, or read the wrong thing.
+This release connects them, and adds the parts that let the simulated Bittle choose for itself
+where to go. All of it is opt-in: `--whole` switches everything on. Without a switch only bug fixes
+change anything, and one of them gives new reference values.
+
+### New reference values (bug fix, not a switch)
+
+The profiling block in `CognitiveBrain.process` called 13 modules a second time every 5000 steps,
+among them the R-STDP step, the Hebbian step and the training of the world model, three of them
+with invented inputs. Measuring the run changed the learning. It now times the sections that run
+anyway. Up to step 4999 old and new runs are identical.
+
+| 10k run, Windows | distance | PCI | PF->PkC | correction |
+|---|---|---|---|---|
+| canonical, v0.8.3 | 0.535 m | 0.0339 | 0.4394 | 0.0225 |
+| canonical, v0.8.4 | 0.527 m | 0.1186 | 0.4321 | 0.0141 |
+| `--snn-substeps 6 --snn-io hardware --no-competence-gate`, v0.8.3 | 1.158 m | 0.4066 | 0.0658 | 0.0291 |
+| same, v0.8.4 | 1.140 m | 0.3049 | 0.0655 | 0.0245 |
+
+The values are exact per platform. Linux gives slightly different ones.
+
+### Errors are visible now
+
+- Fall detection, empowerment and fitness components pass an error on instead of returning a
+  plausible value. Unknown fitness components are refused.
+- A saved cerebellum is loaded completely or not at all, and a mismatch is reported.
+- If the drive loop fails to start, the run ends. `--no-drives` runs without it on purpose.
+- Failed FLOG records are reported and counted (`flog_raster_errors`, `flog_creature_errors`).
+
+### Defects also present in v0.8.3, repaired by `--wire`
+
+Default behaviour is unchanged, so runs without `--wire` still have them.
+
+- The sense of the body read the wrong input channels.
+- The world model took its prediction from the membrane potential of its output cells. With
+  `prediction` a readout learns it from the spikes of the hidden cells instead.
+- On the Bittle each command was compared with the angle of another joint, because actuators and
+  joints are numbered differently. With the right order the limb monitor finds a paralysed leg
+  in simulation, given servos that report their position.
+- The Purkinje and nucleus cells inside the SNN received no current and no synapses (`nuclei`).
+- The terrain reflex used the wrong sign of the slope and did not reach the Bittle's joints
+  (`slopes`).
+- Signals such as boredom, serotonin, learning progress and attention were computed and then
+  read by nobody.
+
+Fixed for everybody: ball, hills and light now appear in scenes whose file has no `worldbody` of
+its own, such as the Bittle's. Before, only the message appeared.
+
+### The whole animal: `--whole`
+
+One switch for the Bittle that turns on everything below, with the settings that were measured.
+See the README for the command.
+
+- **`--wire all`** connects the outputs listed above. Single entries can be named.
+- **`--centres on`** gives curiosity, play and learned fear a common map of directions. One target
+  is chosen, and one action: walk, turn on the spot, back off, or stay and look.
+- **`--centres-memory [FILE]`** remembers what was where, expects it, is surprised when it is gone
+  or new, plans a way there, and learns what it likes. With FILE it survives the run.
+- **Needs and sleep** (`--wire needs,sleep`): needs build up over time, a tired animal lies down,
+  the network replays the day, and it wakes up knowing the place.
+- **`--honest-body`** lets the brain know only what the real Bittle can feel. Its servos report
+  nothing and it has no foot sensors, so it knows its own commands and its inertial sensor.
+  Without joint angles there is no limb monitor and no forward model of the joints.
+  `--joint-feedback` is for robots whose servos report their position.
+- **`--yard`** builds a play yard with boxes, scent spots, objects and a ball; `--yard-renew`
+  exchanges an object from time to time.
+
+### The cerebellar course zone
+
+`--cb-course` steers against a steady drift. The first learning rule did not pass its test. With
+`--cb-course-rule balanced` (potentiation and depression cancel at the resting rate of the
+climbing fibre) and `--steering-mode stride` (steering by unequal strides), the simulated Bittle
+unlearned the drift of a weakened side. The conditions were fixed before the runs:
+
+| Test | Result |
+|---|---|
+| turns less than without the zone | 10 of 10 seeds (median 0.08 against 1.91 deg/s) |
+| turns less than with frozen weights | 9 of 10 seeds |
+| still works with the weights frozen after learning | 16 of 20 seeds |
+| after-effect to the other side once the servos are healthy | 18 of 20 seeds |
+
+A plain integral controller (`--course-integral`) does equally well in the last two tests. The
+result shows that the learning rule works in the body, not that it is needed for this task.
+
+### Not shown
+
+- That `--whole` makes the animal cope better than the default. So far there are single arena runs
+  and short checks. The dogs find things, avoid boxes, notice when a thing is gone and sleep, but
+  they turn on the spot for more than a third of their waking time and slide a little in sleep.
+- That choosing is learned. The rules of the centres are built in; learned are fear, the map, the
+  expectations and the likings.
+- That the network carries the gait. SNN and cerebellum together contribute about 8 % of the joint
+  command in this configuration, the rest is the innate gait.
+- That avoidance is learned. The pre-test of `--obstacle-course` with `--avoid learn` showed no
+  saving of emergency reflexes; the main test was not run. The switches are experimental.
+- That the terrain reflex helps on hills. No benefit was found.
+- Anything on the real robot. `--steering-mode stride` and `--whole` ran in simulation only.
+  Smell, camera and recognising another dog are simulated senses.
+- PF->PkC is not a measure of learning under the default rule: the weights grow without an error
+  signal, because potentiation outweighs depression.
+
+### Further switches (all off by default)
+
+`--heading-reward`, `--heading-reward-start`, `--heading-reward-sham`, `--cb-course-gain`,
+`--cb-course-tau`, `--cb-course-lr`, `--cb-course-efference`, `--freeze-weights`,
+`--freeze-weights-at`, `--servo-gain-until`, `--range-input`, `--avoid-lr`, `--avoid-gain`,
+`--avoid-olive`, `--centres-without`, `--wake-minutes`, `--sleep-minutes`, `--plasticity-genome`.
+`--freeze-weights` holds every connection and proves it with a checksum: a control group for any
+claim that something was learned. The heading reward did not pass its test either. Every switch of
+`train_baby.py` now has a help text.
+
+### Tests and tools
+
+New folder `tests/` with 12 files. Each runs alone, for example `python tests/test_whole.py`, or
+with pytest. New scripts: `check_joint_limits.py`, `analyze_course_zone.py`,
+`evaluate_course_decision.py`, `evaluate_heading_decision.py`. The FLOG gains the state of every
+Purkinje and nucleus cell; `docs/FLOG_FORMAT.md` lists all new fields.
+
+Comments and docstrings of every file changed in this release are in English now. Some older,
+unchanged files still have German ones, and the prompt and keywords of
+`src/bridge/instruction_parser.py` stay German because they are part of its function.
+
+Package version stamps: all eight markers now carry `0.8.4`.
+
 ## v0.8.3 — Shared SNN I/O, diagnostics, and known defects in the learning path (2026-11-28)
 
 No default changes: every new switch is off unless set, and the canonical 10k run reproduces the

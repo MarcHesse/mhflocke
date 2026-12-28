@@ -11,7 +11,7 @@ Joint order (MH-FLOCKE actuator index):
   6: LR shoulder   7: LR knee
 """
 
-__version__ = "1.1"
+__version__ = "1.2"
 #   1.1 (10.10.2026): rest_knee_deg -55 -> -80, STAND_CTRL knee 85 -> 110 deg,
 #   in line with opencat_controller.REST_LOWER.
 __logbook__ = 123
@@ -248,6 +248,23 @@ CPG12_TO_ACTUATOR = {
 # and STAND_CTRL already positions the knees correctly.
 # Previous attempts with negative bias lifted feet off ground.
 KNEE_BIAS = 0.0  # no additional bias
+
+
+# The same table read leg by leg: FL, FR, RL, RR, each hip then knee (#451).
+_BY_LEG = [CPG12_TO_ACTUATOR[i] for i in sorted(CPG12_TO_ACTUATOR)]
+LEG_ACTUATORS = [a for a, _ in _BY_LEG]                       # actuator of each joint in leg order
+FOOT_BODIES = ('shank_lf_1', 'shank_rf_1', 'shank_lr_1', 'shank_rr_1')
+# What this robot feels of its own body (#454). The brain gets nothing that is not in this list. A robot with
+# servos that report their position (Quaddle Buddy and Scout) adds 'joints' in its own profile.
+FEELS = ('inertia', 'commands')
+
+
+def from_leg_order(values: np.ndarray) -> np.ndarray:
+    """Eight joint corrections, leg by leg with all hips turning alike -> actuator order and axes."""
+    out = np.zeros(8)
+    for v, (actuator, sign) in zip(values, _BY_LEG):
+        out[actuator] = v * sign
+    return out
 
 
 def cpg_output_to_ctrl(cpg_output: np.ndarray) -> np.ndarray:

@@ -29,14 +29,14 @@ Ref: Fuchs & Goldner 1986 — gait quality assessment
 Author: MH-FLOCKE Level 15 v0.7.0
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __logbook__ = 97
 
 import numpy as np
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-GAIT_QUALITY_VERSION = "v0.1.0"
+GAIT_QUALITY_VERSION = "v0.1.1"
 
 
 @dataclass
@@ -240,6 +240,12 @@ class GaitQualityAnalyzer:
 
         self._metrics = m
         return m
+
+    def feel(self, rhythm: float, upright: float) -> None:
+        """Rate the gait without angles, feet and height (#454): by the rhythm the inertial sensor feels
+        (0 none, 1 clear) and by how upright the body is. Replaces what analyze() made of the own commands."""
+        rhythm = min(1.0, max(0.0, rhythm))
+        self._metrics.update(periodicity_mean=rhythm, quality_score=0.5 * rhythm + 0.5 * min(1.0, max(0.0, upright)))
 
     def get_reward_components(self) -> Dict[str, float]:
         """Convert gait metrics into reward bonus/penalty components.

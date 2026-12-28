@@ -22,9 +22,15 @@ v0.4.2: Baby-KI support (2026-04-21).
 v0.4.1: original 15-step architecture.
 """
 
-__version__ = "0.4.7"
+__version__ = "0.4.13"
+#   0.4.10 (23.12.2026): the Hebbian step pauses while the SNN weights are frozen
+#   (SNNController.freeze_weights, Logbook #376).
+#   0.4.9 (23.12.2026): the profiler times the real sections of a step instead of calling
+#   13 modules a second time every 5000 steps, which changed learning (Logbook #405).
+#   Behaviour changes from step 5000 on. 0.4.8 was never released.
 __logbook__ = 122
 
+import time
 import torch
 import numpy as np
 from typing import Dict, Optional
@@ -51,9 +57,28 @@ from src.brain.curiosity import CuriosityDrive, CuriosityConfig
 from src.brain.empowerment import EmpowermentDrive, EmpowermentConfig
 
 
+PROFILE_INTERVAL = 5000  # steps between two [BRAIN PROFILE] lines
+
+
+class StepTimer:
+    """Wall-clock laps between the sections of one process() step. Calls no module."""
+
+    def __init__(self):
+        self.laps = {}
+        self._t = time.perf_counter()
+
+    def lap(self, name):
+        now = time.perf_counter()
+        self.laps[name] = now - self._t
+        self._t = now
+
+    def report(self):
+        return '  '.join(f'{k}:{v * 1000:.1f}ms' for k, v in sorted(self.laps.items(), key=lambda x: -x[1]))
+
+
 @dataclass
 class CognitiveBrainConfig:
-    """Konfiguration für das kognitive Gehirn."""
+    """Configuration of the cognitive brain."""
     # World Model
     world_model_hidden: int = 200
     curiosity_weight: float = 0.5
@@ -82,14 +107,14 @@ class CognitiveBrainConfig:
     memory_fragment_length: int = 20
 
     # Synaptogenesis
-    synaptogenesis_interval: int = 10  # Spikes beobachten alle N steps
-    synaptogenesis_consolidate_interval: int = 200  # Konsolidieren alle N steps
+    synaptogenesis_interval: int = 10  # observe the spikes every N steps
+    synaptogenesis_consolidate_interval: int = 200  # consolidate every N steps
 
     # Astrocyte
     astrocyte_cluster_size: int = 100
 
     # PCI
-    pci_interval: int = 500  # PCI messen alle N steps (teuer!)
+    pci_interval: int = 500  # measure the PCI every N steps (expensive)
 
     # ==========================================================
     # Baby-KI intrinsic reward weights (v0.4.2)
@@ -116,9 +141,9 @@ class CognitiveBrainConfig:
 
 class CognitiveBrain:
     """
-    Kognitive Schicht über dem SNN — orchestriert ALLE Module.
+    Cognitive layer above the SNN; it orchestrates all modules.
 
-    Integriert alle Level (1-9) als sensomotorische Äquivalente.
+    Integrates all levels (1-9) as sensorimotor equivalents.
     """
 
     def __init__(self, snn: SNNController, n_sensor_channels: int,
@@ -215,6 +240,15 @@ class CognitiveBrain:
         self.behavior_executor = BehaviorExecutor(n_actuators=n_motors)
         self._current_behavior = 'walk'
         self._motor_modulation = None  # (freq_scale, amp_scale, overrides)
+        self.sense_map = None          # --wire body: {'upright': channel, 'joints': number} of the hardware sensor list
+        self.joint_range = None
+        self.mv = 1.0                  # --wire units: millivolts per threshold
+        self.gwt_cells = None          # --wire attention: the cells each winner raises
+        self.autonomy = None           # --wire needs,sleep,self: src/brain/autonomy.py
+        self.sleep_engine = None       # --wire sleep: src/brain/sleep.py
+        self.push = None               # --wire experience: function, more or less exploration
+        self.loop_behavior = None      # --wire planner: name of the behaviour chosen by the drive loop
+        self.phasic = {'da': 0.0, 'ne': 0.0}  # --wire neuromod: what this step added, for the training loop
 
         # --- Intrinsische Motivation (Phase 9W) ---
         self.curiosity = CuriosityDrive(CuriosityConfig(
@@ -270,9 +304,9 @@ class CognitiveBrain:
                 is_fallen: bool = False,
                 extra_sensor_data: Optional[Dict] = None) -> Dict:
         """
-        Vollständiger 15-Step kognitiver Zyklus.
+        Complete 15-step cognitive cycle.
 
-        Aufgerufen von MuJoCoCreature.step() NACH dem SNN-Step.
+        Called by MuJoCoCreature.step() after the SNN step.
 
         Args:
             sensor_values: Raw sensor values from MuJoCo
@@ -294,6 +328,9 @@ class CognitiveBrain:
         motor_t = self._motor_buf[:len(controls)]
         raw_sensors = list(sensor_values) if not isinstance(sensor_values, list) else sensor_values
 
+        # Laps between the real sections; None in every step that is not profiled.
+        _timer = StepTimer() if (self._step_count + 1) % PROFILE_INTERVAL == 0 else None
+
         # ============================================================
         # 1. SENSE — Raw sensors already available
         # ============================================================
@@ -304,6 +341,12 @@ class CognitiveBrain:
             'joint_angles': raw_sensors[12:12 + self.n_motors] if len(raw_sensors) > 12 else [],
             'joint_velocities': raw_sensors[12 + self.n_motors:] if len(raw_sensors) > 12 + self.n_motors else [],
         }
+        if self.sense_map is not None:                 # height: the robot cannot feel it, so nothing is claimed
+            sensor_data = {
+                'upright': raw_sensors[self.sense_map['upright']],
+                'forward_velocity': float((extra_sensor_data or {}).get('own_speed', 0.0)),
+                'joint_angles': [2.0 * a - 1.0 for a in raw_sensors[:self.sense_map['joints']]],     # +-1: at its stop
+            }
 
         # ============================================================
         # 2. BODY SCHEMA — Check efference copy
@@ -328,6 +371,9 @@ class CognitiveBrain:
             + (1.0 - self.config.proprio_ema_decay) * float(body_anomaly)
         )
         self._proprioceptive_delta = 5.0 * (_prev_ema - self._body_anomaly_ema)
+
+        if _timer is not None:
+            _timer.lap('body_schema')
 
         # ============================================================
         # 3. WORLD MODEL — Vorhersage + Prediction Error
@@ -420,10 +466,13 @@ class CognitiveBrain:
                 vision_start = max(0, n_input - 16)
                 vision_ids = input_ids[vision_start:]
                 # Boost proportional to TPE: TPE=1.0 → +0.5 extra current
-                boost = self._task_prediction_error * 0.5
+                boost = self._task_prediction_error * 0.5 * self.mv
                 self.snn.V[vision_ids] += boost
         else:
             self._task_prediction_error = 0.0
+
+        if _timer is not None:
+            _timer.lap('world_model')
 
         # ============================================================
         # 4. EMOTIONS — Valence-arousal from body signals
@@ -457,6 +506,9 @@ class CognitiveBrain:
         self._scent_reward = _scent_delta + _scent_tonic
         self._last_smell_strength = _smell_now
 
+        if _timer is not None:
+            _timer.lap('emotions')
+
         # ============================================================
         # 5. MEMORY — Record episodes + retrieve similar ones
         # ============================================================
@@ -476,7 +528,7 @@ class CognitiveBrain:
                 k=2
             )
             if memory_recall:
-                # Mismatch: aktuelle Situation vs. erinnerte
+                # mismatch: present situation against the remembered one
                 recalled_mean = memory_recall[0].sensor_seq.mean(axis=0)
                 current = np.array(raw_sensors[:self.n_sensor_channels], dtype=np.float32)
                 diff = current[:len(recalled_mean)] - recalled_mean[:len(current)]
@@ -489,10 +541,18 @@ class CognitiveBrain:
                 if memory_recall[0].total_reward > 0.5 and 'output' in self.snn.populations:
                     out_ids = self.snn.populations['output']
                     recalled_motors = memory_recall[0].motor_seq.mean(axis=0)
-                    m_len = min(len(recalled_motors), len(out_ids))
+                    m_len = min(len(recalled_motors), len(out_ids)) if self.mv == 1.0 else len(recalled_motors)
                     motor_bias = torch.tensor(recalled_motors[:m_len],
                                              dtype=torch.float32, device=self.device)
-                    self.snn.V[out_ids[:m_len]] += motor_bias * 0.15  # gentle top-down bias
+                    if self.mv != 1.0:                 # push and pull cells of the joint that is meant
+                        half = len(out_ids) // len(recalled_motors) // 2
+                        both = torch.stack([motor_bias.clamp(min=0), (-motor_bias).clamp(min=0)], dim=1)
+                        self.snn.V[out_ids[:2 * half * len(motor_bias)]] += both.repeat_interleave(half, dim=1).flatten() * 0.15 * self.mv
+                    else:
+                        self.snn.V[out_ids[:m_len]] += motor_bias * 0.15  # gentle top-down bias
+
+        if _timer is not None:
+            _timer.lap('memory')
 
         # ============================================================
         # 6. DRIVES — Dominanten Antrieb bestimmen
@@ -518,7 +578,12 @@ class CognitiveBrain:
             'limb_degraded': _extra.get('limb_degraded', []),
             'spatial_explored': _extra.get('spatial_explored', 0.0),
             'ball_salience': _extra.get('ball_salience', 0.0),
+            **self._company(_extra.get('others'), sensor_data),
+            **self._needs(),
         })
+
+        if _timer is not None:
+            _timer.lap('drives')
 
         # ============================================================
         # 6b. BEHAVIOR — Drive + knowledge -> autonomous behavior
@@ -532,8 +597,11 @@ class CognitiveBrain:
             prediction_error=prediction_error,
             energy_spent=sum(abs(c) for c in controls),
         )
-        self._current_behavior = self.behavior_planner.update(
-            self.drives.get_state(), situation)
+        if self.loop_behavior is None:
+            self._current_behavior = self.behavior_planner.update(
+                self.drives.get_state(), situation)
+        else:                                          # --wire planner: the drive loop has decided already
+            self._current_behavior = self.loop_behavior
 
         # Update executor with current behavior definition
         current_beh_def = self.behavior_knowledge.get_behavior(self._current_behavior)
@@ -548,8 +616,11 @@ class CognitiveBrain:
             behavior_step=planner_state.get('behavior_step', 0),
         )
 
+        if _timer is not None:
+            _timer.lap('behavior')
+
         # ============================================================
-        # 7. GWT — Competition mit Emotion + Drive Modulation
+        # 7. GWT — competition, modulated by emotion and drive
         # ============================================================
         n_gwt = self.gwt.config.n_neurons
         signals = {}
@@ -564,33 +635,44 @@ class CognitiveBrain:
         signals['motor'][:m_len] = motor_t[:m_len].abs()
         # Predictive: World Model Confidence
         signals['predictive'][0] = max(0, 1.0 - prediction_error * 10)
-        # Error: Prediction Error Salienz
+        # error: salience of the prediction error
         signals['error'][0] = prediction_error * 5.0
-        # Memory: Recall-Stärke
+        # memory: strength of the recall
         if memory_recall:
             signals['memory'][0] = 1.0 - memory_mismatch
 
         # Emotion moduliert Salience
         emotion_mod = self.emotions.get_gwt_salience_modulation()
         drive_bias = self.drives.get_gwt_bias()
-        for name in signals:
-            mod = emotion_mod.get(name, 1.0) * drive_bias.get(name, 1.0)
-            signals[name] *= mod
-
-        gwt_result = self.gwt.step(signals)
+        if self.gwt.relative:
+            if 'self' in self.gwt._modules:
+                signals['self'] = torch.zeros(n_gwt, device=self.device)
+                if self.autonomy.signal is not None:
+                    signals['self'][:len(self.autonomy.signal)] = self.autonomy.signal
+            gwt_result = self.gwt.step(signals, {n: emotion_mod.get(n, 1.0) * drive_bias.get(n, 1.0) for n in signals})
+        else:
+            for name in signals:
+                mod = emotion_mod.get(name, 1.0) * drive_bias.get(name, 1.0)
+                signals[name] *= mod
+            gwt_result = self.gwt.step(signals)
         self._gwt_winner = gwt_result['winning_module']
 
         # Broadcast → SNN hidden neurons (cerebellar pops protected at SNN level)
         broadcast = gwt_result['broadcast_signal']
-        if 'hidden' in self.snn.populations:
+        if self.gwt_cells is not None:
+            self.snn.V[self.gwt_cells[self._gwt_winner]] += 0.1 * self.mv * min(1.0, gwt_result['salience_scores'][self._gwt_winner])
+        elif 'hidden' in self.snn.populations:
             hidden_ids = self.snn.populations['hidden']
             b_len = min(len(broadcast), len(hidden_ids))
-            self.snn.V[hidden_ids[:b_len]] += broadcast[:b_len] * 0.1
+            self.snn.V[hidden_ids[:b_len]] += broadcast[:b_len] * 0.1 * self.mv
+
+        if _timer is not None:
+            _timer.lap('gwt')
 
         # ============================================================
         # 8. METACOGNITION — Confidence, Consciousness Level
         # ============================================================
-        # Behavior-Repertoire zählen
+        # count the repertoire of behaviours
         n_behaviors = len(self.behavior_knowledge.get_all_behaviors()) if hasattr(
             self.behavior_knowledge, 'get_all_behaviors') else 3
         n_skills = len(self.skills.get_frozen_skills())
@@ -628,6 +710,10 @@ class CognitiveBrain:
             current_ne = self.snn.neuromod_levels.get('ne', 0.2)
             if current_ne < 0.6:  # Don't overshoot
                 self.snn.set_neuromodulator('ne', min(0.6, current_ne + 0.02))
+                self.phasic['ne'] += 0.02
+
+        if _timer is not None:
+            _timer.lap('metacog')
 
         # ============================================================
         # 9. CONSISTENCY — Integrity Check
@@ -638,12 +724,15 @@ class CognitiveBrain:
             memory_mismatch=memory_mismatch,
         )
 
+        if _timer is not None:
+            _timer.lap('consistency')
+
         # ============================================================
         # 10. COMBINED REWARD (extern + curiosity + empowerment + drive + emotion)
         # ============================================================
 
         # 10a. Curiosity: World Model Prediction Error → intrinsischer Reward
-        #      Running-Mean-normalisiert, mit Boredom-Impuls bei Stagnation
+        #      normalised by the running mean, with a boredom impulse on stagnation
         self._curiosity_reward = self.curiosity.compute_intrinsic_reward(prediction_error)
         self._cumulative_curiosity = (
             self._cumulative_curiosity * self.config.curiosity_decay +
@@ -651,7 +740,7 @@ class CognitiveBrain:
         )
 
         # 10b. Empowerment: Action→State Mutual Information
-        #      Kreatur will Kontrolle über ihre Umgebung behalten
+        #      the creature wants to keep control of its surroundings
         motor_np = np.array(controls, dtype=np.float32)
         sensor_np = np.array(raw_sensors[:self.n_sensor_channels], dtype=np.float32)
         self.empowerment.record(motor_np, sensor_np)
@@ -661,6 +750,7 @@ class CognitiveBrain:
         # Neuromodulation from curiosity (protected pops keep base tau at SNN level)
         curiosity_neuromod = self.curiosity.get_neuromodulator_signals()
         if curiosity_neuromod['novelty'] > 0.3:
+            self.phasic['da'] += 0.05
             self.snn.set_neuromodulator('da',
                 min(1.0, self.snn.neuromod_levels.get('da', 0.5) + 0.05))
         if curiosity_neuromod['boredom'] > 0.5:
@@ -683,15 +773,19 @@ class CognitiveBrain:
             curiosity_bonus=self._curiosity_reward,
         )
 
-        # Emotion moduliert: negative Valence dämpft Reward (Vorsicht!)
+        # emotion modulates: negative valence damps the reward (caution)
         emotion_factor = 0.7 + emotional_state.valence * 0.3
         combined_reward *= max(0.3, emotion_factor)
+
+        if _timer is not None:
+            _timer.lap('reward')
 
         # ============================================================
         # 11. LEARNING — Evolved Plasticity / R-STDP
         #     Cerebellar populations protected at SNN level (protected_populations)
         # ============================================================
-        if abs(combined_reward) > 1e-6 or abs(prediction_error) > 0.01:
+        learns = not self.asleep and (abs(combined_reward) > 1e-6 or abs(prediction_error) > 0.01)   # asleep only the replay teaches
+        if learns:
             if self.plasticity_rule:
                 self.plasticity_rule.apply(self.snn, reward=combined_reward)
             else:
@@ -704,20 +798,25 @@ class CognitiveBrain:
                 )
 
         # 11b. SKILL PROTECTION — EWC-Schutz eingefrorener Skills
-        if self.skills._current_skill:
+        if self.skills._current_skill or self.skills.held:
             self.skills.on_training_step()
+
+        if _timer is not None:
+            _timer.lap('rstdp')
 
         # ============================================================
         # 12. SYNAPTOGENESIS — SNN-Pattern → Konzept-Graph
         # ============================================================
         synapto_result = None
         if self._step_count % self.config.synaptogenesis_interval == 0:
-            # Spikes beobachten
+            # observe the spikes
             self.synaptogenesis.observe_spikes(self.snn.spikes)
-            # Erfahrung aufzeichnen mit Kontext
-            # Behavior als semantisches Label fuer den Graph
+            # record the experience with its context
+            # behaviour as a semantic label for the graph
             behavior_name = self.behavior_planner.get_state().get(
                 'current_behavior', 'unknown')
+            if self.loop_behavior is not None:
+                behavior_name = self.loop_behavior     # what the animal really does
             # Fix: Add navigation context (Module Audit 2026-03-18)
             # Without ball_heading/distance, concepts are generic ("walk", "chase").
             # With them, concepts become navigation-specific:
@@ -745,27 +844,43 @@ class CognitiveBrain:
             if (apical.abs().sum() > 0 and 'hidden' in self.snn.populations):
                 hidden_ids = self.snn.populations['hidden']
                 ap_len = min(len(apical), len(hidden_ids))
-                self.snn.V[hidden_ids[:ap_len]] += apical[:ap_len] * 0.05
+                if self.synaptogenesis.completes:
+                    self.snn.V[hidden_ids] += apical[hidden_ids] * 0.05 * self.mv
+                else:
+                    self.snn.V[hidden_ids[:ap_len]] += apical[:ap_len] * 0.05 * self.mv
+
+        if _timer is not None:
+            _timer.lap('synaptogenesis')
 
         # 12b. ASTROCYTE GATING — Calcium-Update
         if self.snn.spikes is not None:
             spikes_np = self.snn.spikes.cpu().numpy() if self.snn.spikes.is_cuda else self.snn.spikes.numpy()
             self.astrocytes.update(spikes_np, dt=1.0)
 
+        if _timer is not None:
+            _timer.lap('astrocytes')
+
         # ============================================================
-        # 13. HEBBIAN — Koinzidenz-Lernen
+        # 13. HEBBIAN — learning by coincidence
         #     Cerebellar populations protected at SNN level (protected_populations)
         # ============================================================
-        if self.config.hebbian_rate > 0:
+        if self.config.hebbian_rate > 0 and not self.asleep:
             self._hebbian_step()
+
+        if _timer is not None:
+            _timer.lap('hebbian')
 
         # ============================================================
         # 14. DREAM — Periodisches Offline-Replay + Memory Consolidation
         # ============================================================
-        self.dream_engine.record_experience(sensor_t, motor_t, combined_reward)
+        if self.sleep_engine is None:
+            self.dream_engine.record_experience(sensor_t, motor_t, combined_reward)
+        elif not self.asleep:
+            self.sleep_engine.record(snn_input, combined_reward, prediction_error, learns, sensor_t, motor_t,
+                                     float(_extra.get('obstacle_distance', -1.0)))
 
         dream_result = None
-        if (self.config.dream_interval > 0 and
+        if (self.sleep_engine is None and self.config.dream_interval > 0 and
                 self._step_count > 0 and
                 self._step_count % self.config.dream_interval == 0):
             # dream() calls snn.step() + apply_rstdp() — cerebellar pops
@@ -776,29 +891,35 @@ class CognitiveBrain:
             self._has_dreamed = True
             # Memory Consolidation
             consolidation = self.memory.consolidate()
-            # Synaptogenesis Konsolidierung: Erfahrungen → Konzepte
+            # synaptogenesis consolidation: experiences -> concepts
             synapto_result = self.synaptogenesis.consolidate()
 
+        if _timer is not None:
+            _timer.lap('dream')
+
         # ============================================================
-        # 15. NEUROMOD — Anpassung aus Emotion + Consistency
+        # 15. NEUROMOD — adjusted by emotion and consistency
         #     Protected populations keep base tau at SNN level (get_neuromodulator_tau)
         # ============================================================
-        # Somatic Markers als primäre Quelle
+        # somatic markers as the primary source
         for nm, level in somatic_markers.items():
             if nm in ('da', '5ht', 'ne', 'ach'):
                 self.snn.set_neuromodulator(nm, float(level))
 
-        # Consistency Override bei schwerer Dissonanz
+        # consistency overrides on strong dissonance
         neuromod_reset = consistency_result.get('neuromod_reset', {})
         for nm, level in neuromod_reset.items():
             self.snn.set_neuromodulator(nm, float(level))
 
+        if _timer is not None:
+            _timer.lap('neuromod')
+
         # ============================================================
-        # 15b. PCI — Periodische Bewusstseinsmessung (teuer!)
+        # 15b. PCI — periodic measurement of the perturbational complexity (expensive)
         # ============================================================
-        # Approximation: Statt echte Perturbation (braucht numpy-SNN API)
-        # berechne Spike-Komplexitaet aus aktuellem Aktivitaetsmuster.
-        # Methode: Lempel-Ziv Komplexitaet des binärisierten Spike-Vektors.
+        # Approximation: instead of a real perturbation (needs a numpy SNN API)
+        # compute the spike complexity from the current activity pattern.
+        # Method: Lempel-Ziv complexity of the binarised spike vector.
         if (self.config.pci_interval > 0 and
                 self._step_count > 0 and
                 self._step_count % self.config.pci_interval == 0):
@@ -813,6 +934,9 @@ class CognitiveBrain:
                     import sys
                     print(f"  [PCI] Error: {e}", file=sys.stderr)
                     self._pci_error_logged = True
+
+        if _timer is not None:
+            _timer.lap('pci')
 
         # ============================================================
         # 15c. AROUSAL DRIVE — Internal arousal oscillator (v0.4.5)
@@ -859,53 +983,9 @@ class CognitiveBrain:
         self._last_raw_sensors = raw_sensors
         self._step_count += 1
 
-        # Fine-grained profiling (every 5000 steps)
-        if self._step_count % 5000 == 0:
-            import time as _t
-            _timers = {}
-            _t0 = _t.perf_counter()
-            _ = self.body_schema.update(motor_command=controls, current_sensors=raw_sensors, previous_sensors=self._last_raw_sensors)
-            _timers['body_schema'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            if self._last_sensor is not None:
-                _ = self.world_model.train_step(self._last_sensor[:self.n_sensor_channels], self._last_motor[:self.n_motors], sensor_t[:self.n_sensor_channels])
-            _timers['world_model'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            _ = self.emotions.update(sensor_data=sensor_data, prediction_error=prediction_error, reward=external_reward, is_fallen=is_fallen, extra_data=extra_sensor_data)
-            _timers['emotions'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            self.memory.record_step(sensors=raw_sensors, motors=controls, reward=external_reward, valence=emotional_state.valence, arousal=emotional_state.arousal)
-            _timers['memory'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            _ = self.snn.apply_rstdp(reward_signal=combined_reward, prediction_error=prediction_error)
-            _timers['rstdp'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            self._hebbian_step()
-            _timers['hebbian'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            _ = self.gwt.step(signals)
-            _timers['gwt'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            _ = self.drives.compute_drive_strengths({'upright': 0.5, 'height': 0.5, 'prediction_error': 0.0, 'energy_spent': 0.0, 'is_fallen': False, 'learning_progress': 0.0, 'smell_strength': 0.0, 'scent_reward': 0.0, 'gait_quality': 0.5, 'limb_dead': [], 'limb_degraded': [], 'spatial_explored': 0.0, 'ball_salience': 0.0})
-            _timers['drives'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            _ = self.metacognition.assess_situation(prediction_error=0.0, body_anomaly=0.0, body_confidence=0.0, fitness=0.0, n_episodes=0, behavior_count=3, skill_count=0, modules_active={})
-            _timers['metacog'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            _ = self.consistency.check(prediction_error=0.0, body_anomaly=0.0, memory_mismatch=0.0)
-            _timers['consistency'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            self.synaptogenesis.observe_spikes(self.snn.spikes)
-            _timers['synaptogenesis'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            spikes_np = self.snn.spikes.cpu().numpy()
-            self.astrocytes.update(spikes_np, dt=1.0)
-            _timers['astrocytes'] = _t.perf_counter() - _t0
-            _t0 = _t.perf_counter()
-            self.dream_engine.record_experience(sensor_t, motor_t, combined_reward)
-            _timers['dream_rec'] = _t.perf_counter() - _t0
-            parts = '  '.join(f'{k}:{v*1000:.1f}ms' for k, v in sorted(_timers.items(), key=lambda x: -x[1]))
-            print(f'  [BRAIN PROFILE step {self._step_count}] {parts}')
+        if _timer is not None:
+            _timer.lap('state')
+            print(f'  [BRAIN PROFILE step {self._step_count}] {_timer.report()}')
 
         return {
             'combined_reward': combined_reward,
@@ -987,8 +1067,10 @@ class CognitiveBrain:
         return r
 
     def _hebbian_step(self):
-        """Reines Hebb-Learning: koinzidente Spikes verstärken Synapsen."""
+        """Pure Hebbian learning: coincident spikes strengthen synapses."""
         if self.snn._n_synapses == 0 or self.snn._weight_values is None:
+            return
+        if self.snn._weights_frozen:
             return
 
         spike_f = self.snn.spikes.float()
@@ -1059,11 +1141,11 @@ class CognitiveBrain:
 
     def attach_language_bridge(self, bridge=None):
         """
-        Aktiviert Level 12: Sprachfähigkeit.
+        Enables level 12: language.
         
         Args:
-            bridge: ExperienceNarrator oder TrainingOrchestrator
-                    Wenn None, wird ein Standard-Narrator erstellt.
+            bridge: ExperienceNarrator or TrainingOrchestrator
+                    If None, a default narrator is created.
         """
         if bridge is None:
             from src.bridge.llm_bridge import ExperienceNarrator
@@ -1071,20 +1153,20 @@ class CognitiveBrain:
         self.language_bridge = bridge
 
     def narrate_experience(self) -> str:
-        """Die Kreatur beschreibt ihren aktuellen Zustand in Sprache."""
+        """The creature describes its current state in words."""
         if self.language_bridge is None:
-            return "(keine Sprachfähigkeit)"
+            return "(no language)"
         state = self.get_state()
         return self.language_bridge.narrate_state(state)
 
     def narrate_training(self, stats: Dict) -> str:
-        """Die Kreatur beschreibt ihren Trainingsfortschritt."""
+        """The creature describes the progress of its training."""
         if self.language_bridge is None:
-            return "(keine Sprachfähigkeit)"
+            return "(no language)"
         return self.language_bridge.narrate_training(stats)
 
     def understand_task(self, text: str) -> Dict:
-        """Die Kreatur versteht eine Aufgabe in natürlicher Sprache."""
+        """The creature understands a task in natural language."""
         from src.bridge.llm_bridge import TaskParser
         parser = TaskParser()
         return parser.parse(text).__dict__
@@ -1092,6 +1174,69 @@ class CognitiveBrain:
     # ================================================================
     # Level 13: Theory of Mind Activation
     # ================================================================
+
+    @property
+    def asleep(self) -> bool:
+        return self.sleep_engine is not None and self.autonomy.asleep
+
+    def enable_sleep(self, substeps, dt):
+        from src.brain.sleep import SleepConfig, SleepEngine
+        self.sleep_engine = SleepEngine(self.snn, self.world_model, self.memory, self.synaptogenesis,
+                                        n_sensors=self.n_sensor_channels, n_motors=self.n_motors,
+                                        config=SleepConfig(interval_steps=int(40.0 / dt), substeps=substeps), plasticity_rule=self.plasticity_rule)
+
+    def sleep(self) -> dict:
+        """Replay of the last waking time; the network is itself again afterwards, only its weights have changed."""
+        self._has_dreamed = True
+        return self.sleep_engine.sleep()
+
+    def enable_attention(self, seed=0):
+        """Each module has a sparse group of motor cortex cells of its own; the winner's group is raised (#450)."""
+        self.gwt.relative = True
+        ids = self.snn.populations['motor_hidden'].cpu().numpy()
+        rng = np.random.default_rng([seed, 450])
+        self.gwt_cells = {n: torch.as_tensor(rng.choice(ids, max(1, len(ids) * 15 // 100), replace=False))
+                          for n in ('sensory', 'motor', 'predictive', 'error', 'memory', 'self')}
+
+    _other_before = None
+
+    def _needs(self) -> dict:
+        """What the own goals and the experience add to the drives."""
+        needs = dict(self.autonomy.wish) if self.autonomy is not None else {}
+        if self.autonomy is not None:
+            # comfort was meant to rise with the energy spent in life and got that of one step; tiredness is that sum
+            needs['comfort'] = needs.get('comfort', 0.0) + 0.5 * self.autonomy.system.drives.drives['fatigue'].level
+        if self.push is not None:
+            needs['exploration'] = needs.get('exploration', 0.0) + self.push()
+        return {'needs': needs} if self.autonomy is not None or self.push is not None else {}
+
+    def _company(self, others, sensor_data) -> dict:
+        """--wire others: the nearest animal in sight, [(name, bearing rad, distance m)], for the social drive.
+
+        Theory of mind predicts how bearing and distance will change. How much company is wished for comes from its
+        cooperation signal, which learns whether the animal felt well near the other one.
+        """
+        if not others or self.tom is None:
+            self._other_before = None
+            return {}
+        name, bearing, distance = min(others, key=lambda o: o[2])
+        now = (name, float(bearing), float(distance))
+        if self._other_before is None or self._other_before[0][0] != name:
+            self._other_before, self._other_seen = (now, None, None), None
+        if now != self._other_before[0] or self._other_seen is None:              # a new look, not every step brings one
+            seen = torch.tensor([np.cos(bearing), np.sin(bearing), min(1.0, distance), *(
+                0.0 for _ in range(7))], dtype=torch.float32)
+            own = torch.tensor([sensor_data.get('forward_velocity', 0.0), sensor_data.get('upright', 1.0),
+                                self.emotions.state.valence], dtype=torch.float32)
+            before, seen_before, own_before = self._other_before
+            if seen_before is not None:
+                move = torch.zeros(self.n_motors, dtype=torch.float32)
+                move[0] = float(np.clip((bearing - before[1]) * 10, -1, 1))
+                move[1] = float(np.clip((distance - before[2]) * 10, -1, 1))
+                self.tom.train(seen_before, move, own_before, float(self.emotions.state.valence))
+            self._other_seen = self.tom.step(seen, own)
+            self._other_before = (now, seen, own)
+        return {'other_creature_visible': True, 'company': 0.5 * (1.0 + self._other_seen['cooperation_signal'])}
 
     def enable_tom(self, n_agents: int = 2, device: str = 'cpu'):
         """
@@ -1123,7 +1268,7 @@ class CognitiveBrain:
         self._tom_n_agents = 0
 
     def get_state(self) -> Dict:
-        """Kognitiver Zustand für Dashboard/Logging."""
+        """Cognitive state for dashboard and logging."""
         return {
             'prediction_error': self._prediction_error,
             'curiosity_reward': self._curiosity_reward,

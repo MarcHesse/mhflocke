@@ -4,7 +4,7 @@ MH-FLOCKE — Global Workspace v0.4.1
 Module competition for attentional broadcast (Baars, 1988).
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __logbook__ = 99
 
 import torch
@@ -15,18 +15,18 @@ from dataclasses import dataclass
 
 @dataclass
 class GWTBridgeConfig:
-    """Konfiguration für GWT-SNN Brücke."""
+    """Configuration of the bridge between GWT and SNN."""
     n_neurons: int = 500_000
     n_modules: int = 4
     broadcast_strength: float = 0.5
-    competition_method: str = 'softmax'  # 'softmax' oder 'winner_takes_all'
+    competition_method: str = 'softmax'  # 'softmax' or 'winner_takes_all'
     broadcast_duration: int = 10
     attention_decay: float = 0.95
     device: str = 'cpu'
 
 
 class GWTModule:
-    """Ein Modul das um den Global Workspace Broadcast konkurriert."""
+    """A module that competes for the broadcast of the global workspace."""
 
     def __init__(self, name: str, n_neurons: int, device: str = 'cpu'):
         self.name = name
@@ -39,12 +39,12 @@ class GWTModule:
 
     def compute_salience(self, input_signal: torch.Tensor) -> float:
         """
-        Salienz: Kombination aus Signalstärke und Neuheit.
-        Starke oder plötzlich veränderte Signale = hohe Salienz.
+        Salience: strength of the signal combined with novelty.
+        Strong or suddenly changed signals = high salience.
         """
         strength = input_signal.abs().mean().item()
 
-        # Neuheit: Wie anders ist das Signal vs. letztes?
+        # novelty: how different is the signal from the last one?
         novelty = 0.0
         if self._input_history:
             novelty = abs(strength - self._input_history[-1])
@@ -57,11 +57,11 @@ class GWTModule:
         return self._salience
 
     def get_broadcast_signal(self) -> torch.Tensor:
-        """Das Signal das broadcastet wird wenn dieses Modul gewinnt."""
+        """The signal that is broadcast if this module wins."""
         return self._signal.clone()
 
     def update(self, input_signal: torch.Tensor):
-        """Aktualisiert internen Zustand."""
+        """Updates the internal state."""
         n = min(len(input_signal), self.n_neurons)
         self._signal = torch.zeros(self.n_neurons, device=self.device)
         self._signal[:n] = input_signal[:n].to(self.device)
@@ -69,7 +69,7 @@ class GWTModule:
 
 class GlobalWorkspaceBridge:
     """
-    Verbindet GWT mit Multi-Compartment SNN.
+    Connects the GWT with the multi-compartment SNN.
 
     Pro Step:
     1. Module aktualisieren
@@ -93,11 +93,24 @@ class GlobalWorkspaceBridge:
         self._override_remaining: int = 0
 
     def register_module(self, module: GWTModule):
-        """Registriert ein GWT-Modul."""
+        """Registers a GWT module."""
         self._modules[module.name] = module
 
-    def step(self, module_inputs: Dict[str, torch.Tensor]) -> Dict:
-        """Ein GWT-Schritt."""
+    relative = False                   # --wire attention
+
+    def _against_usual(self, name, strength, gain):
+        """How far a module stands above its own usual strength, in its own usual spread; slow enough to dwell."""
+        u = self.__dict__.setdefault('_usual', {}).setdefault(name, [strength, 0.0, 0.0, 0])
+        u[3] += 1
+        rate = max(0.001, 1.0 / u[3])
+        u[0] += rate * (strength - u[0])
+        u[1] += rate * ((strength - u[0]) ** 2 - u[1])
+        z = (strength - u[0]) / (u[1] ** 0.5 + 1e-9) if u[1] > 1e-18 else 0.0
+        u[2] += 0.05 * (min(5.0, max(0.0, z)) * gain - u[2])
+        return u[2]
+
+    def step(self, module_inputs: Dict[str, torch.Tensor], gains: Optional[Dict[str, float]] = None) -> Dict:
+        """One step of the global workspace."""
         salience_scores = {}
 
         # 1. Module aktualisieren + Salienz berechnen
@@ -105,6 +118,8 @@ class GlobalWorkspaceBridge:
             if name in module_inputs:
                 module.update(module_inputs[name])
                 salience_scores[name] = module.compute_salience(module_inputs[name])
+                if self.relative:
+                    salience_scores[name] = self._against_usual(name, float(module_inputs[name].abs().mean()), (gains or {}).get(name, 1.0))
             else:
                 salience_scores[name] = 0.0
 
@@ -113,7 +128,9 @@ class GlobalWorkspaceBridge:
             winner = self._override_module
             self._override_remaining -= 1
         elif salience_scores:
-            if self.config.competition_method == 'winner_takes_all':
+            if self.relative:                              # the winner keeps the floor until another is clearly stronger
+                winner = max(salience_scores, key=lambda n: salience_scores[n] + (0.2 if n == self._winning_module else 0.0))
+            elif self.config.competition_method == 'winner_takes_all':
                 winner = max(salience_scores, key=salience_scores.get)
             else:  # softmax
                 names = list(salience_scores.keys())
@@ -136,7 +153,7 @@ class GlobalWorkspaceBridge:
         else:
             self._broadcast_age += 1
 
-        # 4. Attention-Map: Broadcast mit Decay
+        # 4. attention map: broadcast with decay
         self._attention_map = (self.config.attention_decay * self._attention_map +
                                (1 - self.config.attention_decay) * self._broadcast_signal.abs())
 
@@ -162,15 +179,15 @@ class GlobalWorkspaceBridge:
         }
 
     def get_apical_context(self) -> torch.Tensor:
-        """Aktueller apikaler Kontext für Multi-Compartment Layer."""
+        """Current apical context for the multi-compartment layer."""
         return self._broadcast_signal.clone()
 
     def get_attention_focus(self) -> str:
-        """Worauf ist die Aufmerksamkeit gerichtet?"""
+        """What is attention directed at?"""
         return self._winning_module
 
     def get_broadcast_history(self, n_steps: int = 50) -> List[Dict]:
-        """Letzte N Broadcast-Entscheidungen."""
+        """The last N broadcast decisions."""
         return self._history[-n_steps:]
 
     def override_attention(self, module_name: str, duration: int = 10):

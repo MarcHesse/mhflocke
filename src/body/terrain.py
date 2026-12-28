@@ -4,6 +4,9 @@ MH-FLOCKE — Terrain v0.4.1
 Procedural heightfield generation and ball injection.
 """
 
+__version__ = "0.4.2"
+__logbook__ = 447
+
 import numpy as np
 from typing import Optional, Tuple
 from dataclasses import dataclass
@@ -17,7 +20,7 @@ class TerrainConfig:
     size_x: float = 100.0            # meters — EXACT config of v034_1773145381 (29.9m, 0 falls)
     size_y: float = 100.0
     resolution: int = 200            # heightfield grid points per axis — ORIGINAL
-    max_height: float = 0.80         # 0.80m: visible with seitliche Beleuchtung. 0.40m=invisible!
+    max_height: float = 0.80         # 0.80m: visible with light from the side. 0.40m=invisible!
     seed: int = 42
     # Visual
     texture_rgb1: str = '0.22 0.38 0.12'   # grass green dark (more contrast)
@@ -331,14 +334,10 @@ def inject_terrain_geoms(xml_string: str, config: TerrainConfig) -> str:
         )
     
     # Inject material into <asset>
-    if '<asset>' in xml_string:
-        xml_string = xml_string.replace('<asset>', '<asset>' + hill_material)
+    xml_string = _add_section(xml_string, 'asset', hill_material)
     
     # Inject hill geoms into worldbody (before creature)
-    xml_string = xml_string.replace(
-        '<worldbody>',
-        '<worldbody>' + hill_geoms
-    )
+    xml_string = _add_section(xml_string, 'worldbody', hill_geoms)
     
     print(f'  Injected {n_hills} hill geoms (h={max_h:.2f}m, r=1.5-4.0m)')
     return xml_string
@@ -390,6 +389,22 @@ def difficulty_from_scene(scene_text: str) -> float:
     return max(0.05, min(0.95, d))
 
 
+def _add_section(xml_string: str, section: str, content: str) -> str:
+    """Put content into <section>. A scene that only includes its robot (Bittle) has no such section of its
+    own: it gets one, MuJoCo merges it with the sections of the included file. Never fails silently."""
+    if f'<{section}>' in xml_string:
+        return xml_string.replace(f'<{section}>', f'<{section}>' + content, 1)
+    if xml_string.count('</mujoco>') != 1:
+        raise ValueError(f'scene has neither <{section}> nor one </mujoco>, cannot add to it')
+    return xml_string.replace('</mujoco>', f'  <{section}>{content}\n  </{section}>\n</mujoco>')
+
+
+def _solid_sphere(body: str, mass: float, radius: float) -> str:
+    """The mass written out: the Bittle file forbids MuJoCo to work it out from the shape."""
+    i = 0.4 * mass * radius ** 2
+    return body.replace('<freejoint', f'<inertial pos="0 0 0" mass="{mass}" diaginertia="{i:.3g} {i:.3g} {i:.3g}"/>\n      <freejoint', 1)
+
+
 def inject_ball(xml_string: str, pos=(8.0, 1.0, 0.12), radius=0.1, mass=0.3) -> str:
     """
     Inject a free-rolling ball into a MuJoCo scene XML.
@@ -418,6 +433,10 @@ def inject_ball(xml_string: str, pos=(8.0, 1.0, 0.12), radius=0.1, mass=0.3) -> 
             condim="3" conaffinity="1"/>
     </body>"""
     # Insert before </worldbody>
+    if '<include' in xml_string:
+        ball_xml = _solid_sphere(ball_xml, mass, radius)
+    if '</worldbody>' not in xml_string:
+        return _add_section(xml_string, 'worldbody', ball_xml)
     return xml_string.replace('</worldbody>', ball_xml + '\n  </worldbody>')
 
 
@@ -464,8 +483,14 @@ def inject_light(xml_string: str, pos=(2.0, 0.5, 0.02), radius=0.15) -> str:
     if '</asset>' in xml_string:
         xml_string = xml_string.replace('</asset>',
                                         light_material + '\n  </asset>')
+    else:
+        xml_string = _add_section(xml_string, 'asset', light_material)
 
     # Insert body before </worldbody>
+    if '<include' in xml_string:
+        light_body = _solid_sphere(light_body, 0.001, radius)
+    if '</worldbody>' not in xml_string:
+        return _add_section(xml_string, 'worldbody', light_body)
     return xml_string.replace('</worldbody>', light_body + '\n  </worldbody>')
 
 

@@ -32,7 +32,10 @@ Usage
     py -3.11 scripts/probe_rstdp.py --repaired --delay 100
 """
 
-__version__ = "0.1.8"
+__version__ = "0.1.9"
+# 0.1.9 (29.11.2026, #361): --elig-decay D overrides the eligibility decay per
+#        control step after --repaired (which sets 0.9998, time constant ~5000
+#        steps). Tests whether a long trace blurs an immediate reward.
 # 0.1.8: --w-max-mh-out: rstdp_w_max only on motor_hidden -> output
 #        (snn_controller rstdp_w_max_projection); --full-scale F shows decoded
 #        values also with snn_io full_scale F (display only -- the PASS rule
@@ -89,6 +92,7 @@ W_MAX = 1.0
 MF_OUT_SCALE = 1.0
 W_MAX_MH_OUT = False
 FULL_SCALE = 1.0
+ELIG_DECAY = None
 
 
 def build(seed, repaired):
@@ -121,6 +125,8 @@ def build(seed, repaired):
         snn.config.reward_baseline = True
         snn.config.eligibility_consume = 1.0
         snn._elig_decay = 0.9998
+    if ELIG_DECAY is not None:
+        snn._elig_decay = float(ELIG_DECAY)
     return snn, built
 
 
@@ -284,9 +290,12 @@ def main():
                     help='also show decoded values with snn_io full_scale (display only)')
     ap.add_argument('--causal', action='store_true',
                     help='SNNConfig.stdp_causal = True (pre-before-post potentiates, #339)')
+    ap.add_argument('--elig-decay', type=float, default=None,
+                    help='eligibility decay per control step, overrides --repaired (0.9998)')
     args = ap.parse_args()
     global N_OUTPUT, OUTPUT_TONIC, CAUSAL, INPUT_GAIN, MH_TONIC, W_MAX, MF_OUT_SCALE
-    global W_MAX_MH_OUT, FULL_SCALE
+    global W_MAX_MH_OUT, FULL_SCALE, ELIG_DECAY
+    ELIG_DECAY = args.elig_decay
     N_OUTPUT = args.n_output
     OUTPUT_TONIC = float(args.output_tonic)
     CAUSAL = bool(args.causal)
@@ -297,6 +306,7 @@ def main():
     W_MAX_MH_OUT = bool(args.w_max_mh_out)
     FULL_SCALE = float(args.full_scale)
     print(f'w_max only on motor_hidden->output: {W_MAX_MH_OUT}, display full_scale {FULL_SCALE:g}')
+    print(f'eligibility decay override: {ELIG_DECAY if ELIG_DECAY is not None else "none"}')
     print(f'input gain {INPUT_GAIN:g}, motor_hidden tonic {MH_TONIC:g}, '
           f'R-STDP w_max {W_MAX:g}, mossy_fibers->output x{MF_OUT_SCALE:g}')
     print(f'output neurons: {N_OUTPUT or "profile (16)"}, output tonic {OUTPUT_TONIC:g}, '

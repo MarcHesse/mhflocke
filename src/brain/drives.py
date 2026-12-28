@@ -4,7 +4,7 @@ MH-FLOCKE — Motivational Drives v0.4.1
 Survival, exploration, comfort, and social drives for behavior selection.
 """
 
-__version__ = "0.7.0"
+__version__ = "0.7.2"
 __logbook__ = 96
 
 import numpy as np
@@ -14,30 +14,30 @@ from dataclasses import dataclass
 
 @dataclass
 class DriveState:
-    """Zustand aller Drives."""
-    survival: float = 0.5       # Aufrecht bleiben, nicht fallen
-    exploration: float = 0.3    # Neue Orte entdecken
-    comfort: float = 0.2       # Energie sparen, stabiler Zustand
-    social: float = 0.0        # Nähe zu anderen (Phase 10-12)
-    play: float = 0.1          # Spieltrieb — Objekte untersuchen, Ball jagen (Panksepp PLAY)
+    """State of all drives."""
+    survival: float = 0.5       # stay upright, do not fall
+    exploration: float = 0.3    # discover new places
+    comfort: float = 0.2       # save energy, stable state
+    social: float = 0.0        # closeness to others (phase 10-12)
+    play: float = 0.1          # play: investigate objects, chase a ball (Panksepp PLAY)
     dominant: str = 'survival'
 
 
 class MotivationalDrives:
     """
-    Biologische Antriebe — Präfrontaler Cortex für Kreaturen.
+    Biological drives; prefrontal cortex for creatures.
     
-    Fünf primäre Drives (angeboren):
-    - SURVIVAL: Aufrecht bleiben, nicht fallen
-    - EXPLORATION: Neue Orte entdecken (Curiosity)
-    - COMFORT: Energie sparen, stabiler Zustand
-    - SOCIAL: Nähe zu anderen Kreaturen
-    - PLAY: Spieltrieb — Objekte untersuchen, Ball jagen (Panksepp 1998)
+    Five primary drives (innate):
+    - SURVIVAL: stay upright, do not fall
+    - EXPLORATION: discover new places (curiosity)
+    - COMFORT: save energy, stable state
+    - SOCIAL: closeness to other creatures
+    - PLAY: play drive, examine objects, chase the ball (Panksepp 1998)
     
-    Der dominante Drive moduliert Reward und GWT-Bias.
+    The dominant drive modulates the reward and the GWT bias.
     """
 
-    # Drive Decay (pro Step tendiert jeder Drive zum Baseline)
+    # decay (each drive tends to its baseline in every step)
     DECAY = 0.98
     
     # Baselines (wohin Drives konvergieren ohne Input)
@@ -53,33 +53,37 @@ class MotivationalDrives:
         self.state = DriveState()
         self._step_count = 0
 
+    use_progress = False
+    _progress = 0.0
+
     def compute_drive_strengths(self, state: dict) -> DriveState:
         """
-        Berechne Drive-Stärken aus Kreatur-Zustand.
+        Computes the strength of the drives from the state of the creature.
         
         Args:
-            state: Dict mit:
+            state: dict with:
                 - upright: float (0..1, Aufrichtung)
-                - height: float (Höhe)
+                - height: float
                 - prediction_error: float (World Model Error)
-                - energy_spent: float (kumulierte Energie)
+                - energy_spent: float (accumulated energy)
                 - is_fallen: bool
                 - learning_progress: float (Fitness-Trend)
-                - other_creature_visible: bool (für Social)
+                - other_creature_visible: bool (for social)
                 
         Returns:
             Aktualisierter DriveState
         """
         # === SURVIVAL: High when danger ===
+        needs = state.get('needs') or {}               # what a goal adds to a drive (--wire needs)
         upright = state.get('upright', 0.5)
         is_fallen = state.get('is_fallen', False)
         height = state.get('height', 0.5)
         
-        survival_signal = 0.0
+        survival_signal = needs.get('survival', 0.0)
         if is_fallen:
-            survival_signal = 1.0  # Maximale Priorität
+            survival_signal = 1.0  # highest priority
         elif upright < 0.5:
-            survival_signal = (0.5 - upright) * 2.0  # Steigt wenn Aufrichtung sinkt
+            survival_signal = (0.5 - upright) * 2.0  # rises when the body tilts
         elif height < 0.2:
             survival_signal = 0.5
         
@@ -108,6 +112,11 @@ class MotivationalDrives:
         explored = state.get('spatial_explored', 0.0)
         coord = state.get('coordination', 0.0)  # Increment b (#209 fix): coordination satisfies the explore drive
         terra_incognita = max(0, 0.3 - explored * 0.5)  # 0% explored → +0.3
+        if self.use_progress:                          # --wire progress: go on where something is being learned
+            # the raw value compares two short stretches and jumps between -0.7 and 0.7, so its mean over about 4 s
+            self._progress += 0.0005 * (learning_progress - self._progress)
+            boredom += 0.3 * min(1.0, max(0.0, self._progress))
+        boredom += needs.get('exploration', 0.0)
         self.state.exploration = (
             self.DECAY * self.state.exploration +
             (1 - self.DECAY) * np.clip(self.BASELINES['exploration'] + boredom + terra_incognita - coord, 0, 1)
@@ -116,7 +125,8 @@ class MotivationalDrives:
         # === COMFORT: High when energy spent ===
         energy = state.get('energy_spent', 0.0)
         # Comfort rises with energy expenditure (fatigue)
-        fatigue = min(energy / 500.0, 0.5)  # Normalisiert
+        fatigue = min(energy / 500.0, 0.5)  # normalised
+        fatigue += needs.get('comfort', 0.0)
         self.state.comfort = (
             self.DECAY * self.state.comfort +
             (1 - self.DECAY) * np.clip(self.BASELINES['comfort'] + fatigue, 0, 1)
@@ -124,7 +134,7 @@ class MotivationalDrives:
         
         # === SOCIAL: High when other creature visible ===
         other_visible = state.get('other_creature_visible', False)
-        social_signal = 0.5 if other_visible else 0.0
+        social_signal = state.get('company', 0.5) if other_visible else 0.0   # company: --wire others
         self.state.social = (
             self.DECAY * self.state.social +
             (1 - self.DECAY) * np.clip(self.BASELINES['social'] + social_signal, 0, 1)
@@ -139,6 +149,7 @@ class MotivationalDrives:
         smell_strength = state.get('smell_strength', 0.0)
         ball_salience = state.get('ball_salience', 0.0)
         play_signal = max(smell_strength, ball_salience) * 0.6  # Vision or smell
+        play_signal += needs.get('play', 0.0)
         if is_fallen:
             play_signal = 0.0  # No play when in danger
         if limb_dead:
@@ -168,15 +179,15 @@ class MotivationalDrives:
     def modulate_reward(self, base_reward: float, upright_bonus: float = 0.0,
                         curiosity_bonus: float = 0.0) -> float:
         """
-        Reward wird durch aktiven Drive moduliert.
+        The reward is modulated by the active drive.
         
-        - Survival aktiv → Upright-Bonus verdoppelt
-        - Exploration aktiv → Curiosity-Bonus verdoppelt
-        - Comfort aktiv → Energiespar-Bonus
+        - survival active -> upright bonus doubled
+        - exploration active -> curiosity bonus doubled
+        - comfort active -> bonus for saving energy
         
         Args:
-            base_reward: Basis-Reward aus Szenario
-            upright_bonus: Aufrecht-Bonus
+            base_reward: base reward of the scenario
+            upright_bonus: bonus for being upright
             curiosity_bonus: Curiosity/Prediction Error Reward
             
         Returns:
@@ -204,7 +215,7 @@ class MotivationalDrives:
         Drive moduliert GWT-Competition Bias.
         
         Returns:
-            Dict mit Bias pro GWT-Modul
+            dict with the bias of each GWT module
         """
         d = self.state.dominant
         
@@ -219,20 +230,20 @@ class MotivationalDrives:
         }
         
         if d == 'survival':
-            bias['sensory'] = 1.5    # Mehr Sensor-Fokus
-            bias['error'] = 1.3      # Fehler erkennen
+            bias['sensory'] = 1.5    # more focus on the senses
+            bias['error'] = 1.3      # notice errors
         elif d == 'exploration':
-            bias['predictive'] = 1.3  # World Model nutzen
-            bias['memory'] = 1.3     # Erinnerungen abrufen
+            bias['predictive'] = 1.3  # use the world model
+            bias['memory'] = 1.3     # recall memories
         elif d == 'comfort':
-            bias['motor'] = 0.7      # Weniger Motor-Aktivität
+            bias['motor'] = 0.7      # less motor activity
         elif d == 'social':
-            bias['social'] = 2.0     # Soziale Signale priorisieren
+            bias['social'] = 2.0     # prefer social signals
         
         return bias
 
     def get_state(self) -> dict:
-        """Für Dashboard/Logging."""
+        """For dashboard and logging."""
         return {
             'survival': round(self.state.survival, 3),
             'exploration': round(self.state.exploration, 3),

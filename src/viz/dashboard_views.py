@@ -21,7 +21,7 @@ Usage:
     start_websocket(app)
 """
 
-__version__ = "1.0"      # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "1.1"      # module version (MAJOR.MINOR; MAJOR = contract change)
 __logbook__ = 61         # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
@@ -853,7 +853,7 @@ def _handle_ws_command(message: str, websocket=None):
         path = cmd.get('path', '')
         # Resolve relative to project root
         if path and not os.path.isabs(path):
-            for base in [os.getcwd(), 'D:/claude/mhflocke', 'D:\\claude\\mhflocke']:
+            for base in [os.getcwd(), os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))]:
                 candidate = os.path.join(base, path)
                 if os.path.exists(candidate):
                     path = candidate

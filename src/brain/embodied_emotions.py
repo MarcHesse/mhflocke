@@ -4,7 +4,7 @@ MH-FLOCKE — Embodied Emotions v0.4.1
 Valence-arousal emotional system derived from body state signals.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __logbook__ = 107
 
 from dataclasses import dataclass, field
@@ -16,14 +16,14 @@ import numpy as np
 
 @dataclass
 class EmotionalState:
-    """Emotionaler Zustand nach Valence-Arousal Modell."""
-    valence: float = 0.0       # -1.0 (Schmerz/Angst) bis +1.0 (Freude)
-    arousal: float = 0.5       # 0.0 (ruhig) bis 1.0 (erregt)
+    """Emotional state after the valence-arousal model."""
+    valence: float = 0.0       # -1.0 (pain, fear) to +1.0 (joy)
+    arousal: float = 0.5       # 0.0 (calm) to 1.0 (excited)
     dominant_emotion: str = "neutral"
     timestamp: float = field(default_factory=time.time)
 
 
-# Emotion-Klassifikation basierend auf Valence-Arousal Quadranten
+# classes of emotion from the quadrants of valence and arousal
 EMOTION_MAP = {
     # (valence_sign, arousal_level) → emotion
     (+1, 'high'): 'excited',     # Hohe Valence + Hoher Arousal = Aufregung
@@ -36,13 +36,13 @@ EMOTION_MAP = {
 
 class EmbodiedEmotions:
     """
-    Valence-Arousal aus Körperzustand — somatische Marker für Kreaturen.
+    Valence and arousal from the state of the body: somatic markers for creatures.
     
-    Keine Text-Analyse, sondern direkte Ableitung aus:
-    - Sensor-Daten (Höhe, Aufrichtung, Geschwindigkeit)
-    - Prediction Error (Überraschung)
+    No analysis of text, derived directly from:
+    - sensor data (height, uprightness, speed)
+    - prediction error (surprise)
     - Reward (Fortschritt)
-    - Sturz-Zustand
+    - fallen or not
     """
 
     # Exponential Moving Average Decay
@@ -60,34 +60,34 @@ class EmbodiedEmotions:
                reward: float, is_fallen: bool,
                extra_data: dict = None) -> EmotionalState:
         """
-        Berechne emotionalen Zustand aus Körpersignalen.
+        Computes the emotional state from signals of the body.
         
         Args:
-            sensor_data: Dict mit height, upright, forward_velocity, joint_angles etc.
+            sensor_data: dict with height, upright, forward_velocity, joint_angles etc.
             prediction_error: World Model Prediction Error (0..1+)
-            reward: Externer Reward (-1..1+)
-            is_fallen: Ob die Kreatur gestürzt ist
+            reward: external reward (-1..1+)
+            is_fallen: whether the creature has fallen
             extra_data: v0.7.0 enriched data (gait_quality, limb_dead, etc.)
             
         Returns:
-            Aktueller EmotionalState
+            the current EmotionalState
         """
         _extra = extra_data or {}
         # === VALENCE (how am I doing?) ===
         valence_signals = []
         
-        # Aufrecht sein = gut
+        # being upright = good
         upright = sensor_data.get('upright', 0.5)
         valence_signals.append(upright * 0.3)  # 0..0.3
         
-        # Fortschritt = gut
+        # progress = good
         valence_signals.append(np.clip(reward * 0.4, -0.4, 0.4))
         
-        # Niedriger Prediction Error = stabile Welt = gut
+        # low prediction error = stable world = good
         pe_valence = (1.0 - min(prediction_error * 3, 1.0)) * 0.15
         valence_signals.append(pe_valence)
         
-        # Sturz = sehr schlecht
+        # a fall = very bad
         if is_fallen:
             valence_signals.append(-0.5)
         
@@ -105,7 +105,7 @@ class EmbodiedEmotions:
             valence_signals.append(-0.5 * len(limb_dead))  # -0.5 per dead limb
         
         # v0.7.0: Obstacle proximity → anxiety (something is close, might hurt)
-        obs_dist = sensor_data.get('obstacle_distance', -1.0)
+        obs_dist = _extra.get('obstacle_distance', sensor_data.get('obstacle_distance', -1.0))  # extra: --wire distance
         if obs_dist >= 0 and obs_dist < 0.3:
             valence_signals.append(-0.2 * (0.3 - obs_dist) / 0.3)  # closer = worse
         
@@ -219,14 +219,14 @@ class EmbodiedEmotions:
 
     def get_somatic_markers(self) -> dict:
         """
-        Neuromodulator-Modulation basierend auf Emotionen (Damasio).
+        Neuromodulator levels that follow from the emotions (Damasio).
         
         Returns:
-            Dict mit Neuromodulator-Levels:
-            - da: Dopamin (Belohnung, positive Valence)
-            - 5ht: Serotonin (Wohlbefinden, stabile Valence)
-            - ne: Noradrenalin (Arousal, Aufmerksamkeit)
-            - ach: Acetylcholin (Lernen, bei negativer Überraschung)
+            dict with neuromodulator levels:
+            - da: dopamine (reward, positive valence)
+            - 5ht: serotonin (well-being, stable valence)
+            - ne: noradrenaline (arousal, attention)
+            - ach: acetylcholine (learning, on negative surprise)
         """
         v = self.state.valence
         a = self.state.arousal
@@ -235,15 +235,15 @@ class EmbodiedEmotions:
             'da':  np.clip(0.3 + v * 0.4, 0.05, 0.9),      # Positiv → DA hoch
             '5ht': np.clip(0.5 + v * 0.2 - a * 0.1, 0.1, 0.8),  # Valence↑, Arousal↓ → 5-HT
             'ne':  np.clip(0.2 + a * 0.5, 0.1, 0.9),        # Arousal → NE
-            'ach': np.clip(0.3 + a * 0.3 - v * 0.2, 0.1, 0.9),  # Überraschung → ACh
+            'ach': np.clip(0.3 + a * 0.3 - v * 0.2, 0.1, 0.9),  # surprise -> ACh
         }
 
     def get_gwt_salience_modulation(self) -> dict:
         """
-        Emotion moduliert GWT-Salience.
+        Emotion modulates the salience in the GWT.
         
-        Ängstliche Kreatur → Error-Modul hat mehr Gewicht
-        Zufriedene Kreatur → Motor-Modul hat mehr Gewicht (Exploitation)
+        Fearful creature -> the error module gets more weight
+        Contented creature -> the motor module gets more weight (exploitation)
         """
         v = self.state.valence
         a = self.state.arousal
@@ -258,7 +258,7 @@ class EmbodiedEmotions:
         }
 
     def _classify_emotion(self, valence: float, arousal: float) -> str:
-        """Emotion aus Valence-Arousal Quadranten bestimmen.
+        """Emotion from the quadrant of valence and arousal.
         
         Thresholds widened (v0.4.1) — original thresholds were too narrow,
         causing perpetual 'neutral' in Go2 training runs.
@@ -273,7 +273,7 @@ class EmbodiedEmotions:
         return EMOTION_MAP.get((v_sign, a_level), 'neutral')
 
     def get_state(self) -> dict:
-        """Für Dashboard/Logging."""
+        """For dashboard and logging."""
         return {
             'valence': round(self.state.valence, 3),
             'arousal': round(self.state.arousal, 3),

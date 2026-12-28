@@ -11,7 +11,9 @@ v0.5.0: Optional cerebellum persistence (Issue #159). save_brain/load_brain
         old bundles simply lack the key and load fine.
 """
 
-__version__ = "0.5.0"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.2"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.1 (23.12.2026): a cerebellum state that does not fit is reported; before, it was
+#   skipped without a word (Logbook #394, #395).
 __logbook__ = 55          # mh-logbuch module entry
 __status__  = "active"     # active | veraltet | neu
 
@@ -26,16 +28,16 @@ from pathlib import Path
 def save_brain(brain, snn, path: str, metadata: Optional[Dict] = None,
                cerebellum=None):
     """
-    Speichert kompletten CognitiveBrain-State.
+    Saves the complete state of the CognitiveBrain.
     
     Args:
         brain: CognitiveBrain Instanz
         snn: SNNController Instanz
         path: Zielpfad (.pt Datei)
-        metadata: Optional dict mit Name, Generation, etc.
-        cerebellum: Optional CerebellarLearning. Wenn gesetzt, wird sein
-            state_dict() unter state['cerebellum'] gespeichert (Issue #159 —
-            PF->PkC-Gewichte liegen sonst nirgends im Bundle, siehe #23).
+        metadata: optional dict with name, generation, etc.
+        cerebellum: optional CerebellarLearning. If given, its
+            state_dict() is stored under state['cerebellum'] (Issue #159:
+            the PF->PkC weights are nowhere else in the bundle, see #23).
     """
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     
@@ -104,17 +106,17 @@ def save_brain(brain, snn, path: str, metadata: Optional[Dict] = None,
 
 def load_brain(brain, snn, path: str, cerebellum=None) -> Dict:
     """
-    Lädt kompletten CognitiveBrain-State.
+    Loads the complete state of the CognitiveBrain.
     
     Args:
-        brain: CognitiveBrain Instanz (muss bereits initialisiert sein)
+        brain: CognitiveBrain instance (must be initialised already)
         snn: SNNController Instanz
         path: Quellpfad (.pt Datei)
-        cerebellum: Optional CerebellarLearning. Wenn gesetzt UND das Bundle
-            ein state['cerebellum'] enthält, wird dessen state_dict geladen.
+        cerebellum: optional CerebellarLearning. If given and the bundle
+            contains state['cerebellum'], its state_dict is loaded.
         
     Returns:
-        Metadata dict aus dem gespeicherten State
+        Metadata dict of the stored state
     """
     state = torch.load(path, map_location='cpu', weights_only=False)
     
@@ -162,8 +164,11 @@ def load_brain(brain, snn, path: str, cerebellum=None) -> Dict:
         if cb_state is not None:
             try:
                 cerebellum.load_state_dict(cb_state)
-            except Exception:
-                pass  # shape mismatch (stale topology) -> keep fresh cerebellum
+            except ValueError as e:
+                # Stale topology. load_state_dict() checks before it writes, so the
+                # cerebellum is still the fresh one.
+                print(f'  WARNING: learned cerebellum NOT loaded from {path}, '
+                      f'starting with a fresh one: {e}')
 
     return state.get('metadata', {})
 
@@ -173,7 +178,7 @@ def load_brain(brain, snn, path: str, cerebellum=None) -> Dict:
 # ============================================================
 
 def _save_snn(snn) -> dict:
-    """SNN-Gewichte, Traces, Neuromodulatoren."""
+    """SNN weights, traces, neuromodulators."""
     return {
         'V': snn.V.cpu(),
         'spikes': snn.spikes.cpu(),
@@ -233,6 +238,7 @@ def _save_world_model(wm) -> dict:
         'prediction_history': list(wm._prediction_history)[-200:] if hasattr(wm, '_prediction_history') else [],
         'n_sensors': wm.n_sensors,
         'n_motors': wm.n_motors,
+        **({'readout': wm.readout} if wm.readout is not None else {}),
     }
 
 
@@ -240,6 +246,8 @@ def _load_world_model(wm, data: dict):
     """World Model wiederherstellen."""
     if 'snn' in data:
         _load_snn(wm.snn, data['snn'])
+    if wm.readout is not None and 'readout' in data and data['readout']['W'].shape == wm.readout['W'].shape:
+        wm.readout = data['readout']
     if hasattr(wm, '_prediction_history'):
         wm._prediction_history = data.get('prediction_history', [])
 
@@ -285,7 +293,7 @@ def _load_gwt(gwt, data: dict):
 # ============================================================
 
 def _save_emotions(emo) -> dict:
-    """Emotionaler Zustand + History."""
+    """Emotional state and history."""
     return {
         'valence': emo.state.valence,
         'arousal': emo.state.arousal,
@@ -602,10 +610,10 @@ def _load_dream_engine(dream, data: dict):
 
 def brain_info(path: str) -> dict:
     """
-    Liest Metadaten eines gespeicherten Brain-States ohne alles zu laden.
+    Reads the metadata of a stored brain state without loading everything.
     
     Returns:
-        Dict mit version, step_count, consciousness_level, etc.
+        dict with version, step_count, consciousness_level, etc.
     """
     state = torch.load(path, map_location='cpu', weights_only=False)
     info = {

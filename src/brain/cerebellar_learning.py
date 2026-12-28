@@ -9,7 +9,34 @@ v0.5.0: DCN Rebound Burst Detection (Issue #104).
          Ref: Gauck & Jaeger 2000, Aizenman & Bhatt 2003.
 """
 
-__version__ = "0.5.2"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.9"     # module version (MAJOR.MINOR; MAJOR = contract change)
+#   0.5.8 (24.12.2026): course zone, rule 'balanced': config.course_efference takes the
+#   turn expected from the own steering off the error; sensor_data['course_hold'] pauses
+#   the zone (Logbook #428). Default off = unchanged.
+#   0.5.7 (23.12.2026): config.course_rule = 'balanced' (default 'legacy' = unchanged).
+#   Logbook #416: the legacy rule of the course zone balances LTP and LTD only at
+#   about 14 climbing-fibre pulses per second, so both zones run into the bound
+#   whatever the error is.
+#   0.5.6 (23.12.2026): freeze_weights() / weights_checksum() / verify_frozen_weights()
+#   for control runs without learning (Logbook #376). Not frozen = unchanged.
+#   0.5.5 (23.12.2026): load_state_dict() checks all shapes first and raises ValueError
+#   without changing anything. Before, PF-PkC weights of any shape were assigned and a
+#   later error left a half loaded cerebellum (Logbook #394, #395).
+#   0.5.4 (13.12.2026): export_cell_state() for the training log: per-cell Purkinje
+#   compartments, calcium, simple/complex spike counts since the last call, CF/PF input,
+#   DCN, rebound, corrections (Logbook #383-#387). Observation only, nothing is written
+#   back; the 10k references stay bit-identical.
+#   0.5.3 (29.11.2026): config.course_zone (default False = unchanged).
+#   Logbook #363: locomotor adaptation to a one-sided weakness is cerebellar
+#   (split-belt treadmill: Morton & Bastian 2006), and it acts on the
+#   coordination between the legs, not on single joints. The existing yaw
+#   climbing fibre (section 4) cannot see a drift: yaw_rate / 1 rad/s with
+#   threshold 0.05 ignores 0.04-0.09 rad/s, and it goes to the unverified
+#   legacy diagonal shoulder mapping. The course zone is a separate pair of
+#   Purkinje groups (turn left / turn right) on the same parallel fibres, with
+#   the same LTD/LTP rule, taught by a climbing fibre from the gait-cycle
+#   average of the yaw rate, and its DCN output is a steering command for the
+#   CPG (gait_blend), not a joint offset.
 #   0.5.2 (17.10.2026): config.attitude_only (default False = unchanged).
 #   Logbook #333: with leg_map 'bittle' the shoulders still received climbing
 #   fibres from yaw (diagonal, legacy), the forward model (joint prediction
@@ -38,6 +65,7 @@ __version__ = "0.5.2"     # module version (MAJOR.MINOR; MAJOR = contract change
 __logbook__ = 23          # mh-logbuch module entry
 __status__  = "active"    # active | veraltet | neu
 
+import zlib
 import torch
 import numpy as np
 from dataclasses import dataclass
@@ -121,6 +149,29 @@ class CerebellarConfig:
     # (roll, pitch, lateral, vestibular, height); forward-model, yaw,
     # velocity and obstacle CF off; corrections only on the knees.
     attitude_only: bool = False
+    # Course zone (29.11.2026, logbook #363). Default False = unchanged.
+    course_zone: bool = False
+    course_tau: float = 480.0      # yaw-rate average in control steps (~1 gait cycle)
+    course_scale: float = 0.1      # rad/s that give a full climbing-fibre pulse
+    course_gain: float = 1.0       # DCN difference -> steering command
+    course_lr: float = 1.0         # multiplier on ltd_rate / ltp_rate for the zone
+    # Learning rule of the course zone (23.12.2026, logbook #416):
+    # 'legacy':   pulses every 50 steps while the error exceeds the threshold.
+    # 'balanced': random spikes around a spontaneous rate. LTP per step = LTD per spike
+    #             x spikes per step at rest, so without an error nothing is learned on
+    #             average, and a rate below rest teaches as well as one above it.
+    course_rule: str = 'legacy'
+    course_dt: float = 0.002       # s per control step, turns the rate into a probability
+    course_cf_rate: float = 1.0    # spontaneous climbing-fibre rate in Hz
+    course_cf_mod: float = 2.0     # rate at full error = rest x (1 + this); never below 0
+    course_ltd: float = 0.3        # LTD per spike and unit eligibility (x course_lr)
+    # Purkinje cells per zone, each with its own climbing fibre on the same parallel fibres.
+    # Only their mean reaches the DCN, so the zone keeps the mean weight and the mean spike
+    # count. A single fibre at 1 Hz would leave the course to the chance of a few spikes.
+    course_cells: int = 100
+    # Yaw rate in rad/s expected per unit of deliberate steering (#428). The climbing fibres get
+    # the measured turn minus this expectation, so only the unexpected part is an error.
+    course_efference: float = 0.0
 
 
 # ============================================================================
@@ -203,6 +254,7 @@ class InferiorOlive:
         # motor commands to expected sensory consequences.
         self._forward_gain = np.ones(n_actuators) * 0.02  # initial guess: small
         self._forward_gain_lr = 0.001  # how fast the forward model adapts
+        self._weights_frozen = False   # set by CerebellarLearning.freeze_weights() (#376)
         self._accum_actual_delta = np.zeros(n_actuators)
         self._accum_predicted_delta = np.zeros(n_actuators)
 
@@ -273,6 +325,53 @@ class InferiorOlive:
         self._vestibular_gain_correction = 1.0  # multiplicative, 1.0 = unchanged
         self._vestibular_gain_lr = 0.02  # per-cycle learning rate
         self._vestibular_cf = 0.0  # for logging
+
+        # --- Course error (29.11.2026, logbook #363) ---
+        self._course_yaw_ema = 0.0
+        self._course_err = 0.0
+
+    def course_cf(self, sensor_data: dict, pulse: bool):
+        """Climbing fibres for the course zone: (cf_turn_left, cf_turn_right).
+
+        The yaw rate is averaged over about one gait cycle (course_tau control
+        steps), so the trot's yaw wobble cancels and a steady drift remains.
+        Biology: the olive signals a sustained, direction-specific error to the
+        microzone whose output must rise. A drift to the right (negative yaw
+        rate) teaches the turn-left zone, and the reverse.
+        """
+        ang = sensor_data.get('angular_velocity', None)
+        if ang is not None and len(ang) > 2:
+            tau = max(1.0, float(getattr(self.config, 'course_tau', 480.0)))
+            yaw = float(ang[2])
+            if self.config.course_efference:
+                yaw -= self.config.course_efference * float(sensor_data['course_command'])
+            self._course_yaw_ema += (yaw - self._course_yaw_ema) / tau
+        if not pulse:
+            return 0.0, 0.0
+        return self._course_error_cf()
+
+    def course_rates(self, sensor_data: dict):
+        """Climbing-fibre rates in Hz of (turn left, turn right), rule 'balanced'.
+
+        The same averaged yaw rate as course_cf(), but as a shift of the spontaneous rate:
+        a drift to the right raises the rate of the turn-left zone and lowers the other.
+        """
+        self.course_cf(sensor_data, False)            # only updates the average
+        c = self.config
+        err = float(np.clip(self._course_yaw_ema / max(1e-6, float(c.course_scale)), -1.0, 1.0))
+        self._course_err = err
+        return tuple(c.course_cf_rate * max(0.0, 1.0 + c.course_cf_mod * e) for e in (-err, err))
+
+    def _course_error_cf(self):
+        """Pulses of rule 'legacy': size of the error, nothing below the threshold."""
+        scale = max(1e-6, float(getattr(self.config, 'course_scale', 0.1)))
+        err = float(np.clip(self._course_yaw_ema / scale, -1.0, 1.0))
+        self._course_err = err
+        if abs(err) <= self.config.cf_threshold:
+            return 0.0, 0.0
+        if err < 0.0:          # turning right -> more left steering needed
+            return -err, 0.0
+        return 0.0, err        # turning left -> more right steering needed
 
     def compute_cf_signal(self, sensor_data: dict) -> np.ndarray:
         """
@@ -473,8 +572,9 @@ class InferiorOlive:
             # Navigation prediction error
             nav_pe = predicted_delta - actual_delta
             # Adapt heading gain (forward model for navigation)
-            self._heading_gain += self._heading_gain_lr * nav_pe * np.sign(self._prev_steering)
-            self._heading_gain = np.clip(self._heading_gain, 0.001, 0.1)
+            if not self._weights_frozen:
+                self._heading_gain += self._heading_gain_lr * nav_pe * np.sign(self._prev_steering)
+                self._heading_gain = np.clip(self._heading_gain, 0.001, 0.1)
             # CF magnitude (for PkC learning and gain correction)
             self._navigation_cf = float(np.clip(nav_pe, -1.0, 1.0))
             # Steering gain correction: integrate navigation CF
@@ -554,6 +654,35 @@ class InferiorOlive:
 
         return np.clip(cf, 0.0, 1.0)
 
+    own_joints = False                 # --wire forward
+
+    def _forward_by_joint(self, sensor_data, is_pulse, cf):
+        """The same comparison, joint by joint: a servo moves towards its target, and goes on moving.
+
+        expected movement = a * (target - angle) + b * last movement; a and b are learned per joint, every step.
+        A climbing fibre fires when a movement misses that by more than twice the usual, and the more the more skilled
+        the animal is (sensor_data['forward_model_gain'], developmental_schedule).
+        """
+        angle, target = (np.asarray(sensor_data[k], dtype=float) for k in ('joint_angles_by_motor', 'joint_targets'))
+        f = self.__dict__.setdefault('_own', {'w': np.zeros((self.n_actuators, 2)), 'x': None, 'angle': angle, 'usual': np.full(self.n_actuators, np.nan)})
+        moved = angle - f['angle']
+        if f['x'] is not None:
+            expected = np.sum(f['w'] * f['x'], axis=1)
+            error = moved - expected
+            if not self._weights_frozen:
+                f['w'] += 0.1 * (error / (1e-6 + np.sum(f['x'] ** 2, axis=1)))[:, None] * f['x']
+            size = error ** 2
+            f['usual'] = np.where(np.isnan(f['usual']), size, f['usual'] + 0.002 * (size - f['usual']))
+            self._prediction_error_mean = float(np.mean(np.abs(error)))
+            f['z'] = error / np.sqrt(f['usual'] + 1e-14)
+            if is_pulse:
+                strength = np.clip((np.abs(f['z']) - 2.0) / 2.0, 0.0, 1.0) * 0.4 * float(sensor_data.get('forward_model_gain', 1.0))
+                for j in range(self.n_actuators):
+                    k = 2 * j + (1 if error[j] > 0 else 0)
+                    if strength[j] > self.config.cf_threshold and k < self.n_pkc:
+                        cf[k] = max(cf[k], strength[j])
+        f['x'], f['angle'] = np.stack([target - angle, moved], axis=1), angle.copy()
+
     def _accumulate_forward_model(self, sensor_data: dict,
                                    is_pulse: bool, cf: np.ndarray):
         """
@@ -569,6 +698,8 @@ class InferiorOlive:
         signal is the MOST informative input for cerebellar learning.
         Ref: Wolpert 1998, Miall & Wolpert 1996.
         """
+        if self.own_joints:
+            return self._forward_by_joint(sensor_data, is_pulse, cf)
         joint_pos = sensor_data.get('joint_positions', None)
         motor_cmd = sensor_data.get('motor_commands', None)
 
@@ -597,8 +728,9 @@ class InferiorOlive:
             # Adapt forward model (gradient descent on prediction error)
             gain_update = (self._forward_gain_lr * pred_error
                            * np.sign(self._prev_motor_cmd))
-            self._forward_gain += gain_update
-            self._forward_gain = np.clip(self._forward_gain, 0.001, 0.5)
+            if not self._weights_frozen:
+                self._forward_gain += gain_update
+                self._forward_gain = np.clip(self._forward_gain, 0.001, 0.5)
 
             # Convert per-joint prediction error to per-PkC CF signal
             n_legs = 4
@@ -834,6 +966,17 @@ class CerebellarLearning:
         self._rebound_burst: Optional[torch.Tensor] = None
         self._rebound_decay = 0.7  # Burst decays over ~3 steps
 
+        # Course zone state (29.11.2026, logbook #363), built lazily on the
+        # first update with config.course_zone, because train_baby sets the
+        # flag after construction.
+        self._weights_frozen = False          # set by freeze_weights() (#376)
+        self._frozen_checksum: Optional[int] = None
+        self._course_w: Optional[torch.Tensor] = None
+        self._course_mask: Optional[torch.Tensor] = None
+        self._course_elig: Optional[torch.Tensor] = None
+        self._course_ca: Optional[torch.Tensor] = None
+        self._course_steer: float = 0.0
+
         # Stats for dashboard
         self.stats = {
             'grc_sparseness': 0.0,
@@ -883,6 +1026,51 @@ class CerebellarLearning:
             device=self.device,
         )
         self._pkc_layer = PurkinjeCompartmentLayer(pkc_cfg)
+
+    cells_live, _usual_drive, _gaba = False, None, None      # --wire nuclei
+    PKC_REST, PKC_DRIVE = 0.55, 0.25   # current of a Purkinje cell: about 25 Hz by itself, more or less with its drive
+    DCN_REST, GABA = 0.35, 8.0         # current of a nucleus cell: about 35 Hz by itself; what Purkinje spikes take away
+
+    def wake_cells(self):
+        """Give the Purkinje and nucleus cells of the network the connections the cerebellum computes with.
+
+        Each Purkinje cell inhibits its own nucleus cell, as in the rate model; the nuclei reach the motor cortex
+        (dentate, thalamus, cortex). The joint correction stays where it is, nothing goes to the legs twice.
+        """
+        snn = self.snn
+        pre, post = snn._weight_indices if snn._weight_indices is not None else ([], [])
+        self.cells_live = True
+        if len(pre) and bool(torch.isin(pre, self._pop_dcn).any()):
+            return                                         # a resumed brain has them already
+        snn.neuron_types[self._pop_pkc] = -1.0
+        new = [torch.stack([self._pop_pkc, self._pop_dcn])]
+        weights = [torch.full((len(self._pop_pkc),), -1.0)]
+        cortex = snn.populations.get('motor_hidden')
+        if cortex is not None and len(cortex):
+            source = self._pop_dcn[torch.randint(0, len(self._pop_dcn), (2 * len(cortex),))]
+            new.append(torch.stack([source, cortex.repeat(2)]))
+            weights.append(0.3 + 0.3 * torch.rand(2 * len(cortex)))
+        idx, w = torch.cat(new, 1).to(snn._weight_indices.device), torch.cat(weights).to(snn._weight_values)
+        snn._weight_indices = torch.cat([snn._weight_indices, idx], 1)
+        snn._weight_values = torch.cat([snn._weight_values, w])
+        snn._eligibility = torch.cat([snn._eligibility, torch.zeros_like(w)])
+        snn._rebuild_sparse_weights()
+
+    def _fired(self, creature):
+        return creature._accumulated_spikes[self._pop_pkc].float() / creature.SNN_SUBSTEPS
+
+    def _drive_cells(self, pkc_graded, fired):
+        """pkc_graded: drive of each Purkinje cell in the rate model; fired: its spikes in the network, per ms.
+
+        The drive is taken against its own usual size (mean over all cells, some 20 s), as it is tiny and grows
+        with learning. The inhibition outlasts the spike: a trace of about 50 ms.
+        """
+        now = float(pkc_graded.mean())
+        self._usual_drive = now if self._usual_drive is None else self._usual_drive + 1e-4 * (now - self._usual_drive)
+        self._gaba = fired if self._gaba is None else self._gaba + 0.04 * (fired - self._gaba)
+        pkc = self.PKC_REST + self.PKC_DRIVE * (pkc_graded / max(self._usual_drive, 1e-6) - 1.0).clamp(-1.0, 2.0)
+        self.snn.cell_current = (torch.cat([self._pop_pkc, self._pop_dcn]),
+                                 torch.cat([pkc, self.DCN_REST - self.GABA * self._gaba]).to(self.snn.dtype))
 
     def update(self, creature, sensor_data: dict):
         """
@@ -948,6 +1136,20 @@ class CerebellarLearning:
         #    calcium spike triggered by CF gates LTD
         self._pkc_layer.step(pf_input=pf_to_pkc, cf_input=cf_t)
 
+        # Per-cell record for the training log (observation only): spike counts
+        # since the last export_cell_state() call, last CF and PF input.
+        _sp = self._pkc_layer.spikes.detach().float()
+        _cs = self._pkc_layer.complex_spike.detach().float()
+        if getattr(self, '_rec_simple', None) is None or self._rec_simple.shape != _sp.shape:
+            self._rec_simple = torch.zeros_like(_sp)
+            self._rec_complex = torch.zeros_like(_cs)
+            self._rec_steps = 0
+        self._rec_simple += _sp
+        self._rec_complex += _cs
+        self._rec_steps += 1
+        self._rec_cf = cf_t.detach().clone()
+        self._rec_pf = pf_to_pkc.detach().clone()
+
         # 6. Eligibility traces (PF activity)
         self._pf_eligibility = (self._pf_eligibility * self.config.eligibility_decay +
                                 pf_rates.unsqueeze(1) * self._pf_pkc_mask.float())
@@ -983,8 +1185,9 @@ class CerebellarLearning:
         self.stats['da_level'] = da_level
         self.stats['ltp_da_mod'] = ltp_da_mod
         self.stats['ltd_da_mod'] = ltd_da_mod
-        self._pf_pkc_weights = (self._pf_pkc_weights + dw).clamp(0.0, 2.0)
-        self._pf_pkc_weights *= self._pf_pkc_mask.float()
+        if not self._weights_frozen:
+            self._pf_pkc_weights = (self._pf_pkc_weights + dw).clamp(0.0, 2.0)
+            self._pf_pkc_weights *= self._pf_pkc_mask.float()
 
         self._ltd_acc += float(ltd.sum())
         self._ltp_acc += float(ltp.sum())
@@ -992,6 +1195,10 @@ class CerebellarLearning:
         self.stats['ltp_applied'] = self._ltp_acc
         self.stats['pf_pkc_mean_weight'] = float(
             self._pf_pkc_weights.sum() / max(1, self._pf_pkc_mask.sum()))
+
+        # 7b. Course zone (logbook #363), off by default.
+        if bool(getattr(self.config, 'course_zone', False)):
+            self._update_course(pf_rates, sensor_data)
 
         # 8. DCN output: tonic - PkC inhibition + REBOUND BURST
         #
@@ -1034,6 +1241,9 @@ class CerebellarLearning:
                           self._pkc_layer.activity * 0.2)
         # Normalize to 0..1 range
         pkc_graded = pkc_graded.clamp(0.0, 1.5) / 1.5
+
+        if self.cells_live and hasattr(creature, '_accumulated_spikes'):
+            self._drive_cells(pkc_graded, self._fired(creature))
 
         # --- REBOUND BURST DETECTION ---
         # Detect when PkC inhibition DROPS (= CF-triggered calcium fading)
@@ -1079,6 +1289,103 @@ class CerebellarLearning:
             'grc_sparseness': self.stats['grc_sparseness'],
             'dcn_activity': self.stats['dcn_activity'],
         }
+
+    def _update_course(self, pf_rates: torch.Tensor, sensor_data: dict):
+        """Course zone: two Purkinje groups (0 = turn left, 1 = turn right).
+
+        Same parallel fibres and the same LTD/LTP rule as the joint zones:
+        a climbing fibre raises dendritic calcium, LTD weakens the parallel
+        fibres that were active (eligibility), Purkinje drive falls, the DCN
+        is disinhibited and that zone's output rises. LTP consolidates while
+        the climbing fibre is silent. Output: steering command
+        (DCN turn-left minus DCN turn-right) * course_gain, clipped to [-1, 1].
+        """
+        n_grc = pf_rates.shape[0]
+        rule = self.config.course_rule
+        if rule not in ('legacy', 'balanced'):
+            raise ValueError(f"course_rule must be 'legacy' or 'balanced', got {rule!r}")
+        if rule == 'balanced':
+            self._learn_course_balanced(pf_rates, sensor_data)
+            self._course_output(pf_rates)
+            return
+        if self._course_w is None or self._course_w.shape[0] != n_grc:
+            mask = torch.rand(n_grc, 2, device=self.device) < self.config.pf_pkc_prob
+            w_init = 0.5 / (self.config.pf_pkc_prob * n_grc) ** 0.5
+            w = torch.rand(n_grc, 2, device=self.device) * w_init + w_init * 0.5
+            self._course_mask = mask
+            self._course_w = w * mask.float()
+            self._course_elig = torch.zeros(n_grc, 2, device=self.device)
+            self._course_ca = torch.zeros(2, device=self.device)
+            if self._weights_frozen:          # just created, not learned
+                self._frozen_checksum = self.weights_checksum()
+
+        pulse = (self._step % 50 == 0)            # same cadence as the balance CF
+        cf_l, cf_r = self.inferior_olive.course_cf(sensor_data, pulse)
+        cf = torch.tensor([cf_l, cf_r], device=self.device, dtype=torch.float32)
+        # Dendritic calcium: jumps with the climbing fibre, decays over ~12 steps
+        self._course_ca = (self._course_ca * 0.85 + cf).clamp(0.0, 2.0)
+
+        self._course_elig = (self._course_elig * self.config.eligibility_decay
+                             + pf_rates.unsqueeze(1) * self._course_mask.float())
+        lr = float(getattr(self.config, 'course_lr', 1.0))
+        silent = (self._course_ca < 0.05).float()
+        dw = (-self.config.ltd_rate * lr * self._course_elig * self._course_ca.unsqueeze(0)
+              + self.config.ltp_rate * lr * self._course_elig * silent.unsqueeze(0))
+        if not self._weights_frozen:
+            self._course_w = ((self._course_w + dw).clamp(0.0, 2.0)) * self._course_mask.float()
+        self.stats['course_cf_left'] = float(cf_l)
+        self.stats['course_cf_right'] = float(cf_r)
+        self._course_output(pf_rates)
+
+    def _learn_course_balanced(self, pf_rates: torch.Tensor, sensor_data: dict):
+        """Rule 'balanced' (#416): LTD per climbing-fibre spike, constant LTP in between."""
+        c = self.config
+        if self._course_w is None or self._course_w.shape[0] != pf_rates.shape[0]:
+            # Both zones get the same fibres and weights, so their outputs cancel until
+            # something is learned. Start in the middle of the range: weights can go both ways.
+            n = pf_rates.shape[0]
+            mask = (torch.rand(n, 1, device=self.device) < c.pf_pkc_prob).expand(n, 2).clone()
+            w = (torch.rand(n, 1, device=self.device) + 0.5).expand(n, 2)
+            self._course_mask = mask
+            self._course_w = w * mask.float()
+            self._course_elig = torch.zeros(n, 2, device=self.device)
+            self._course_rng = np.random.default_rng(int(torch.randint(2 ** 31, (1,)).item()))
+            if self._weights_frozen:          # just created, not learned
+                self._frozen_checksum = self.weights_checksum()
+        self._course_elig = (self._course_elig * c.eligibility_decay
+                             + pf_rates.unsqueeze(1) * self._course_mask.float())
+        if sensor_data.get('course_hold'):    # a manoeuvre with another gait, or lying down
+            self.stats['course_cf_left'] = self.stats['course_cf_right'] = 0.0
+            return
+        p = np.array(self.inferior_olive.course_rates(sensor_data)) * c.course_dt
+        cells = int(c.course_cells)
+        cf = self._course_rng.binomial(cells, np.minimum(p, 1.0)) / cells     # spikes per cell
+        if not self._weights_frozen:
+            rest = c.course_cf_rate * c.course_dt
+            step = torch.from_numpy(rest - cf).to(self.device, torch.float32)
+            dw = c.course_ltd * c.course_lr * self._course_elig * step.unsqueeze(0)
+            self._course_w = (self._course_w + dw).clamp(0.0, 2.0) * self._course_mask.float()
+        self.stats['course_cf_left'], self.stats['course_cf_right'] = float(cf[0]), float(cf[1])
+
+    def _course_output(self, pf_rates: torch.Tensor):
+        """Purkinje drive -> DCN -> steering command, the same for both rules."""
+        drive = pf_rates @ self._course_w                       # [2]
+        pkc = drive.clamp(0.0, 1.5) / 1.5
+        dcn = self.config.dcn_tonic - pkc * 0.8
+        gain = float(getattr(self.config, 'course_gain', 1.0))
+        steer = float((dcn[0] - dcn[1]).item()) * gain
+        self._course_steer = float(np.clip(steer, -1.0, 1.0))
+
+        self.stats['course_err'] = float(self.inferior_olive._course_err)
+        self.stats['course_steer'] = self._course_steer
+        self.stats['course_drive_left'] = float(drive[0].item())
+        self.stats['course_drive_right'] = float(drive[1].item())
+
+    def get_course_steer(self) -> float:
+        """Steering command from the course zone (0.0 when it is off)."""
+        if not bool(getattr(self.config, 'course_zone', False)):
+            return 0.0
+        return float(self._course_steer)
 
     def compute_corrections(self, snn_controls: list,
                              upright: float = 1.0) -> np.ndarray:
@@ -1146,7 +1453,45 @@ class CerebellarLearning:
         else:
             corrections = np.clip(corrections, -0.5, 0.5)
         self.stats['correction_magnitude'] = float(np.abs(corrections).mean())
+        self._last_corrections = np.asarray(corrections, dtype=float).copy()
         return corrections
+
+    def export_cell_state(self) -> dict:
+        """Per-cell cerebellar state for the training log.
+
+        Spike counts are summed since the previous call and reset here. Values are
+        copies; nothing is written back.
+        """
+        L = self._pkc_layer
+        if L is None:
+            return {}
+
+        def f(t):
+            return [round(float(x), 5) for x in t.detach().cpu().reshape(-1)]
+
+        out = {'cb_pkc_soma': f(L.V_soma), 'cb_pkc_apical': f(L.V_apical),
+               'cb_pkc_basal': f(L.V_basal), 'cb_pkc_calcium': f(L.calcium),
+               'cb_pkc_threshold': float(L.config.v_threshold),
+               'cb_pkc_complex_threshold': float(L.config.complex_spike_threshold),
+               'cb_output_mode': str(getattr(self.config, 'output_mode', 'legacy'))}
+        if getattr(self, '_rec_simple', None) is not None:
+            out['cb_pkc_simple_count'] = [int(x) for x in self._rec_simple.cpu()]
+            out['cb_pkc_complex_count'] = [int(x) for x in self._rec_complex.cpu()]
+            out['cb_steps_since_record'] = int(self._rec_steps)
+            out['cb_cf'] = f(self._rec_cf)
+            out['cb_pf'] = f(self._rec_pf)
+            self._rec_simple.zero_()
+            self._rec_complex.zero_()
+            self._rec_steps = 0
+        if self._last_dcn is not None:
+            out['cb_dcn'] = [round(float(x), 5) for x in np.asarray(self._last_dcn).reshape(-1)]
+        rb = getattr(self, '_rebound_burst', None)
+        if rb is not None:
+            out['cb_rebound'] = f(rb)
+        lc = getattr(self, '_last_corrections', None)
+        if lc is not None:
+            out['cb_corrections'] = [round(float(x), 6) for x in lc]
+        return out
 
     def get_stats(self) -> dict:
         """Return stats for dashboard/logging. Resets LTD/LTP accumulators."""
@@ -1200,6 +1545,27 @@ class CerebellarLearning:
             'dcn_activity': self.stats.get('dcn_activity', 0.0),
         }
 
+    def freeze_weights(self):
+        """Hold PF-PkC weights, course zone and the learned gains of the olive (#376)."""
+        self._weights_frozen = True
+        self.inferior_olive._weights_frozen = True
+        self._frozen_checksum = self.weights_checksum()
+
+    def weights_checksum(self) -> int:
+        """CRC32 over everything the cerebellum learns."""
+        olive = self.inferior_olive
+        crc = zlib.crc32(np.asarray(olive._forward_gain, dtype=np.float64).tobytes())
+        crc = zlib.crc32(np.float64(olive._heading_gain).tobytes(), crc)
+        for t in (self._pf_pkc_weights, self._course_w):
+            if t is not None:
+                crc = zlib.crc32(t.detach().cpu().contiguous().numpy().tobytes(), crc)
+        return crc
+
+    def verify_frozen_weights(self):
+        """Raise if a frozen value changed after all."""
+        if self._weights_frozen and self.weights_checksum() != self._frozen_checksum:
+            raise RuntimeError('frozen cerebellar weights have changed')
+
     def state_dict(self) -> dict:
         """Serialize for checkpoint."""
         sd = {
@@ -1213,7 +1579,25 @@ class CerebellarLearning:
         return sd
 
     def load_state_dict(self, state: dict):
-        """Restore from checkpoint."""
+        """Restore from checkpoint: everything, or ValueError and nothing is changed."""
+        if self._weights_frozen:
+            raise RuntimeError('cerebellar weights are frozen; load them before freeze_weights()')
+        current = self.state_dict()
+        wrong = []
+
+        def check(name, saved, own):
+            if own is not None and saved is not None and tuple(saved.shape) != tuple(own.shape):
+                wrong.append(f'{name} saved {tuple(saved.shape)}, expected {tuple(own.shape)}')
+
+        for key in ('pf_pkc_weights', 'pf_pkc_mask'):
+            if current[key] is not None and state.get(key) is None:
+                wrong.append(f'{key} missing')
+            check(key, state.get(key), current[key])
+        for key, own in current.get('pkc_layer', {}).items():
+            check(f'pkc_layer.{key}', state.get('pkc_layer', {}).get(key), own)
+        if wrong:
+            raise ValueError('cerebellum state does not fit: ' + '; '.join(wrong))
+
         if state.get('pf_pkc_weights') is not None:
             self._pf_pkc_weights = state['pf_pkc_weights'].to(self.device)
         if state.get('pf_pkc_mask') is not None:
