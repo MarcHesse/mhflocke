@@ -7,7 +7,7 @@ PIL-based dashboard overlay for video rendering.
 to the Bittle-only naming. go2_dashboard.py remains as a back-compat shim.)
 """
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 __logbook__ = 152
 
 import gc
@@ -102,6 +102,31 @@ def _glass(w, h, radius=6):
 
 
 # ═══════════════════════════════════════════════════════════
+# VALUES: REAL OR A DASH
+# ═══════════════════════════════════════════════════════════
+
+class _Missing(float):
+    """Stands for a number the log does not hold: counts as its default, is written as a dash (#463)."""
+
+    def __format__(self, spec):
+        return '\u2014'
+
+    def __str__(self):
+        return '\u2014'
+
+
+class Frame(dict):
+    """One frame of the log. A number that is missing is shown as a dash, not as 0.0000."""
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        if isinstance(default, (int, float)) and not isinstance(default, bool):
+            return _Missing(default)
+        return default
+
+
+# ═══════════════════════════════════════════════════════════
 # RIGHT COLUMN WIDGETS
 # ═══════════════════════════════════════════════════════════
 
@@ -180,7 +205,7 @@ def _widget_cerebellum(w, h, s):
         fw = max(0, min(bw, int(bw * min(1.0, float(val)))))
         if fw > 2:
             d.rounded_rectangle([(bar_x, by), (bar_x + fw, by + 10)], radius=3, fill=(*color, 200))
-        d.text((bar_x + bw + 4, y), f'{float(val):.4f}', fill=(*color, 200), font=_f(10))
+        d.text((bar_x + bw + 4, y), f'{val:.4f}', fill=(*color, 200), font=_f(10))
         y += 18
     return panel
 
@@ -250,7 +275,7 @@ def _widget_forward_model(w, h, s):
         fw = max(0, min(bw, int(bw * min(1.0, float(val)))))
         if fw > 2:
             d.rounded_rectangle([(bar_x, by), (bar_x + fw, by + 12)], radius=3, fill=(*color, 220))
-        d.text((bar_x + bw + 4, y), f'{float(val):.4f}', fill=(*color, 210), font=_f(11))
+        d.text((bar_x + bw + 4, y), f'{val:.4f}', fill=(*color, 210), font=_f(11))
         y += 22
 
     # Closed-Loop adaptation state (Issue #78)
@@ -319,7 +344,7 @@ def _widget_reflex(w, h, s):
         fw = max(0, min(bw, int(bw * min(1.0, float(val)))))
         if fw > 2:
             d.rounded_rectangle([(bar_x, by), (bar_x + fw, by + 12)], radius=3, fill=(*color, 200))
-        d.text((bar_x + bw + 4, y), f'{float(val):.4f}', fill=(*color, 200), font=_f(12))
+        d.text((bar_x + bw + 4, y), f'{val:.4f}', fill=(*color, 200), font=_f(12))
         y += 26
     return panel
 
@@ -327,7 +352,7 @@ def _widget_reflex(w, h, s):
 def _widget_behavior_emotion(w, h, s):
     """Combined behavior state + dominant emotion + drive."""
     panel, d = _glass(w, h)
-    beh = s.get('behavior', 'walk')
+    beh = s.get('behavior', '') or '\u2014'
     freq = s.get('freq_scale', 1.0)
     amp = s.get('amp_scale', 1.0)
     emo = s.get('emotion_dominant', '')
@@ -419,9 +444,9 @@ def _widget_brain_status(w, h, s):
     d.text((w - 60, y), f'{pci:.3f}', fill=(*pci_c, 220), font=_f(_fs))
     y += line
 
-    # Learning progress
-    lp = s.get('learning_progress', s.get('pred_error', 0.0))
-    d.text((10, y), 'Learning', fill=(*GREY, 200), font=_f(_fs))
+    # Prediction error of the forward model of the body (until 0.5.2 labelled 'Learning')
+    lp = s.get('pred_error', 0.0)
+    d.text((10, y), 'Body PE', fill=(*GREY, 200), font=_f(_fs))
     d.text((w - 60, y), f'{lp:.4f}', fill=(*ICE, 200), font=_f(_fs))
     y += line
 
@@ -440,7 +465,7 @@ def _widget_distance(w, h, s):
     """Distance + speed."""
     panel, d = _glass(w, h)
     best = s.get('max_distance', 0.0)
-    now = s.get('current_distance', best)
+    now = s['current_distance'] if 'current_distance' in s else best
     speed = s.get('vel_mps', 0.0)
     d.text((10, 6), 'FROM START', fill=(*CYAN, 240), font=_f(13, True))
     d.text((10, 24), f'{now:.2f}m', fill=(*GREEN, 255), font=_f(28, True))
@@ -624,7 +649,7 @@ def _widget_pci(w, h, s):
     """Perturbational complexity of the network. The line at 0.31 comes from human EEG and is orientation only."""
     panel, d = _glass(w, h)
     pci = s.get('pci', 0.0)
-    cl = s.get('consciousness_level', s.get('c_level', 0))
+    cl = s.get('c_level', 0) if 'c_level' in s else s.get('consciousness_level', 0)
     dev = s.get('dev_phase', '')
     pc = VIOLET if pci > 0.31 else ICE
     d.text((10, 6), 'PCI', fill=(*VIOLET, 240), font=_f(13, True))
@@ -671,13 +696,13 @@ def _brand_bar(w, h, stats):
                            fill=(8, 10, 16, 160), outline=(0, 200, 220, 50))
 
     step = stats.get('step', 0)
-    total = stats.get('total_steps', 50000)
+    total = stats.get('total_steps', 0)
 
     draw.text((10, 4), 'MH-FLOCKE', fill=(*CYAN, 240), font=_f(17, True))
-    version = stats.get('version', 'v0.4.3')
-    draw.text((130, 6), f'Level 15 {version}', fill=(*GREY, 180), font=_f(13))
+    version = stats.get('version', '')
+    draw.text((130, 6), f'{version}', fill=(*GREY, 180), font=_f(13))
 
-    creature = stats.get('creature', 'Go2')
+    creature = stats.get('creature', '')
     task = stats.get('task', '')
     _cf = _f(17, True)
     draw.text((280, 6), creature, fill=(*WHITE, 200), font=_cf)
@@ -843,7 +868,7 @@ def _draw_steering_arrow(canvas, stats, cam_params):
 
     # --- VOR steering arrow (replaces old olfactory arrow) ---
     steering = stats.get('steering_offset', 0.0)
-    vor_smoothed = stats.get('vor_smoothed', steering)
+    vor_smoothed = stats['vor_smoothed'] if 'vor_smoothed' in stats else steering
     ball_heading = stats.get('ball_heading', 0.0)
     if abs(vor_smoothed) < 0.005 and abs(ball_heading) < 0.02:
         return  # No visual target, no arrow
@@ -964,6 +989,7 @@ class BittleDashboardOverlay:
         """
         if cam_params:
             self._cam.update(cam_params)
+        stats = Frame(stats)
 
         scene = Image.fromarray(scene_rgb)
         if scene.size != (self.w, self.h):
@@ -981,10 +1007,10 @@ class BittleDashboardOverlay:
         # ── BRAND BAR (top left) ──
         brand_w = min(int(550 * self._scale), self.w - rw - 30)
         brand_stats = dict(stats)
-        brand_stats['creature'] = stats.get('creature', 'Freenove')
+        brand_stats['creature'] = stats.get('creature', '')
         brand_stats['task'] = stats.get('task', stats.get('terrain_type', 'flat'))
-        brand_stats['total_steps'] = stats.get('total_steps', 50000)
-        brand_stats['version'] = stats.get('version', 'v0.4.3')
+        brand_stats['total_steps'] = int(stats.get('total_steps', 0))
+        brand_stats['version'] = stats.get('version', '')
         w_brand = _brand_bar(brand_w, 28, brand_stats)
         canvas.paste(w_brand, (10, 10), w_brand)
         w_brand.close()

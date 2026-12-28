@@ -11,7 +11,7 @@ Modules:
   task_rewards.py       — Declarative reward components
 """
 
-__version__ = "0.8.4.2"
+__version__ = "0.8.4.3"
 __logbook__ = 159
 
 from src.bridge.llm_bridge import (

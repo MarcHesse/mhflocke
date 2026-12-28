@@ -10,7 +10,7 @@ Usage:
     python scripts/render_bittle.py creatures/bittle/v043_.../training_log.bin --speed 3
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __logbook__ = 155
 
 import sys, os
@@ -169,7 +169,7 @@ def render_end_card(w, h, fps, dur, pipe, stats):
                fill=(0, a(200), a(220)), width=max(2, int(2*sc)))
         lines = [
             f'Distance: {stats.get("max_distance", 0):.2f}m  \u00b7  Falls: {stats.get("falls", 0)}',
-            f'Best upright streak: {stats.get("best_upright_streak", 0):,}',
+            'Best upright streak: ' + (f'{stats["best_upright_streak"]:,} steps' if 'best_upright_streak' in stats else '\u2014'),
             f'Stability: {stats.get("actor_competence", 0):.3f}  \u00b7  innate gait at {stats.get("cpg_weight", 0):.0%} of full stroke',
             f'Architecture: Izhikevich SNN + CPG + R-STDP + Cerebellum',
             '',

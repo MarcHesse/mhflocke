@@ -4,7 +4,7 @@ MH-FLOCKE — World Model v0.4.1
 Spiking world model with prediction error and dream-based consolidation.
 """
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 __logbook__ = 104
 
 import torch
@@ -206,6 +206,11 @@ class DreamEngine:
         mean_prediction_error is measured on the replayed steps against the state that followed. A
         hallucinated step has nothing to compare with, so without a replayed step it is None (#461).
         """
+        # The log reports the learning signal of the waking network. A dream calls apply_rstdp too, and
+        # with --log-every 1000 every log line falls on a dream step, so its values were logged (#463).
+        shown = ('_last_pe', '_last_reward_in', '_last_combined', '_last_modulator')
+        awake = {k: getattr(self.creature_snn, k, 0.0) for k in shown}
+
         n_replay = 0
         n_hallucination = 0
         errors = []
@@ -257,6 +262,9 @@ class DreamEngine:
                 self.creature_snn.step(snn_input)
 
                 n_hallucination += 1
+
+        for k, v in awake.items():
+            setattr(self.creature_snn, k, v)
 
         return {
             'n_replay_steps': n_replay,

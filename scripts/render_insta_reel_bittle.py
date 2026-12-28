@@ -17,7 +17,7 @@ Sound (SAME speed!):
         --speed 5 --title-dur 0 --end-dur 4 --mux creatures/bittle/v043_1781448987/training_log_insta_bittle.mp4
 """
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __logbook__ = 158
 
 import sys, os, time, struct, json, subprocess, argparse, gc
@@ -189,9 +189,9 @@ def main():
 
         # Hook (first 5s) then behaviour caption
         if t < 5.0:
-            _ctext(d, cx, SAFE_TOP + 20, 'THIS ROBOT TAUGHT', f_hook, WHITE)
-            _ctext(d, cx, SAFE_TOP + 72, 'ITSELF TO WALK', f_hook, WHITE)
-            _ctext(d, cx, SAFE_TOP + 140, 'no external reward', f_cap, GOLD)
+            _ctext(d, cx, SAFE_TOP + 20, 'A ROBOT DOG WITH', f_hook, WHITE)
+            _ctext(d, cx, SAFE_TOP + 72, 'A SPIKING NETWORK', f_hook, WHITE)
+            _ctext(d, cx, SAFE_TOP + 140, 'the gait is innate', f_cap, GOLD)
         else:
             beh = str(stats.get('behavior', ''))
             cap = CAPTION.get(beh, beh.replace('_', ' '))
@@ -228,7 +228,7 @@ def main():
         d.rectangle([90 + cbar, by, 90 + bar_w, by + 14], outline=GREY)
 
         _ctext(d, cx, 18, 'MH-FLOCKE', f_small, GREY)
-        _ctext(d, cx, OUT_H - 36, 'no external reward · open source · mhflocke.com', f_small, GREY)
+        _ctext(d, cx, OUT_H - 36, ('no external reward · ' if stats.get('reward_blend') == 0 else '') + 'open source · mhflocke.com', f_small, GREY)
         ffmpeg.stdin.write(np.array(canvas).tobytes())
         if vf % 60 == 0:
             print(f'  body {vf}/{n_body}  step:{step}  beh:{stats.get("behavior","")}  cpg:{cpg:.0%}')
@@ -240,9 +240,9 @@ def main():
     f_b = _f(56, True); f_m = _f(34, True); f_s = _f(26)
     for vf in range(n_cta):
         canvas = Image.new('RGB', (OUT_W, OUT_H), BG); d = ImageDraw.Draw(canvas); cx = OUT_W // 2; cy = OUT_H // 2
-        _ctext(d, cx, cy - 150, 'A robot dog that', f_m, ICE)
-        _ctext(d, cx, cy - 104, 'taught itself to walk', f_m, ICE)
-        _ctext(d, cx, cy - 14, 'NO EXTERNAL REWARD', f_b, GOLD)
+        _ctext(d, cx, cy - 150, 'A robot dog with', f_m, ICE)
+        _ctext(d, cx, cy - 104, 'a spiking neural network', f_m, ICE)
+        _ctext(d, cx, cy - 14, 'THE GAIT IS INNATE', f_b, GOLD)
         _ctext(d, cx, cy + 80, 'Full video on YouTube', f_s, CYAN)
         _ctext(d, cx, cy + 128, 'MH-FLOCKE · mhflocke.com', f_s, WHITE)
         ffmpeg.stdin.write(np.array(canvas).tobytes())

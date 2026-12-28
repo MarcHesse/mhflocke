@@ -6,7 +6,7 @@ brain.pt, run folder or log of this repository is touched.
     py -3.11 tests/test_freeze_weights.py        (also works with pytest)
 """
 
-__version__ = "1.1"
+__version__ = "1.2"
 __logbook__ = 376
 import json
 import os
@@ -223,7 +223,11 @@ def test_run_same_start():
         code, out, _ = run('plain', ARGS + list(extra))
         assert code == 0, out[-400:]
         return out.split('checksum SNN ')[1].split(' ->')[0], out.split('cerebellum ')[-1][:8]
-    assert start('--same-start') == start('--same-start', '--freeze-weights')
+    scaling = ['--synaptic-scaling']
+    for extra in ([], scaling, scaling + ['--symmetric-output-init'], scaling + ['--rstdp-w-max', '0.5']):
+        learning = start('--same-start', *extra)
+        for part in ('all', 'snn', 'cerebellum'):
+            assert learning == start('--same-start', '--freeze-weights', part, *extra), (part, extra)
     assert start() != start('--freeze-weights'), 'without the switch they differ, which is why it exists'
 
 

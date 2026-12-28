@@ -2,7 +2,7 @@
 """
 MH-FLOCKE — Baby-KI Training
 ============================
-"A puppy learns to walk because falling feels bad and moving feels good."
+"Falling feels bad and moving feels good." The gait is innate; what is learned lies on top of it.
 
 Based on train_v032.py v0.4.3 with ONE surgical change:
   The reward signal sent to creature.step() is replaced by intrinsic reward
@@ -55,7 +55,9 @@ Usage:
 Author: MH-FLOCKE Level 15 v0.4.3
 """
 
-__version__ = "0.8.25"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+__version__ = "0.8.26"    # module version (MAJOR.MINOR.PATCH); Baby-KI trainer
+#   0.8.26 (28.12.2026, PATCH): --same-start holds with --synaptic-scaling too (#464); log and checkpoint carry the package version instead
+#   of a fixed v0.8.1, FLOG field best_upright_streak (#463).
 #   0.8.25 (28.12.2026, PATCH: new switches, default off = bit-identical): --freeze-weights snn or
 #   cerebellum, --same-start (#462). The gate is described as what it is: a measure of time upright.
 #   0.8.24 (28.12.2026, PATCH: recording only): FLOG field dream_error (#461).
@@ -780,7 +782,7 @@ def main():
         (3.0, 1.5, 0.12),   # Stage 3: significant (~27°)
         (3.0, 2.0, 0.12),   # Stage 4: original position (~34°)
     ]
-    parser = argparse.ArgumentParser(description='MH-FLOCKE Level 15 v0.4.3')
+    parser = argparse.ArgumentParser(description=f'MH-FLOCKE v{_PACKAGE_VERSION}')
     parser.add_argument('--scene', type=str, default='walk on hilly grassland',
                         help="Text that names the terrain and the task, e.g. 'flat' or 'walk on hilly grassland'.")
     parser.add_argument('--steps', type=int, default=200000,
@@ -1562,7 +1564,7 @@ def main():
 
     print(f'\n{"="*65}')
     print(f'  MH-FLOCKE -- Baby-KI v{_PACKAGE_VERSION} (train_baby {__version__})')
-    print(f'  "A puppy learns to walk because falling feels bad."')
+    print(f'  "Falling feels bad, moving feels good." The gait is innate.')
     _blend = args.reward_blend
     if _blend == 0.0:
         print(f'  Reward: PURE INTRINSIC (no external reward)')
@@ -2567,7 +2569,7 @@ def main():
                 'steps': total_steps,
                 'record_interval': args.record_interval,   # pose-logging cadence; render_bittle reads this for sim_dt timing
                 'device': device,
-                'version': 'v0.8.1',
+                'version': f'v{_PACKAGE_VERSION}',
                 'n_neurons': creature.snn.config.n_neurons,
                 'population_sizes': {
                     'n_input': creature.n_input_neurons,
@@ -3090,7 +3092,7 @@ def main():
     if args.same_start:
         creature.snn.bound_weights()
     if args.freeze_weights in ('all', 'snn'):
-        creature.snn.freeze_weights()
+        creature.snn.freeze_weights(bounded=args.same_start)
     if args.freeze_weights in ('all', 'cerebellum') and cb:
         cb.freeze_weights()
     if args.freeze_weights:
@@ -5545,7 +5547,7 @@ def main():
                         return getattr(obj, attr, default)
                     except Exception:
                         return default
-                flog_data = {'phase': 'level15', 'step': step, 'distance': d, 'max_distance': max_dist,
+                flog_data = {'phase': 'level15', 'step': step, 'best_upright_streak': best_upright_streak, 'distance': d, 'max_distance': max_dist,
                     'falls': fall_count, 'reward': reward, 'upright': upright,
                     'is_fallen': 1 if is_fallen else 0, 'recoveries': recovery_count,
                     'da_reward': da_signal, 'vel_mps': vel_mps,
@@ -6265,7 +6267,7 @@ def main():
         'cpg_phases': spinal_cpg._phases.tolist() if hasattr(spinal_cpg, '_phases') else [],
         'cpg_step': spinal_cpg._step,
         'cpg_type': 'opencat' if _use_opencat_gait else ('mogli' if getattr(args, 'neural_cpg', False) else 'spinal'),
-        'version': 'v0.8.1', 'scene': args.scene, 'seed': args.seed,
+        'version': f'v{_PACKAGE_VERSION}', 'scene': args.scene, 'seed': args.seed,
         'terrain_type': terrain_cfg.terrain_type, 'terrain_difficulty': terrain_cfg.difficulty,
         'flog_path': flog_path,
         'flog_frames': recorder.frame_count if recorder else 0,

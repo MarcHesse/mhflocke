@@ -2,6 +2,49 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## v0.8.4.3 — Every display and claim checked against its source (2026-12-28)
+
+After two outside reviews had found wrong displays, every number in the renderers and every claim in
+the README was checked against the code and a real log. Behaviour is unchanged: the 10k run is
+identical in its results and in the checksums of the weights.
+
+### Wrong texts, removed
+
+- The reel renderer had "THIS ROBOT TAUGHT ITSELF TO WALK" and "A robot dog that taught itself to
+  walk" built in, whatever the run showed. The gait is innate. It now says so. "No external reward"
+  appears only if the log says that the run had none. Reels rendered before carry the old text.
+- The start banner of `train_baby.py` said that a puppy learns to walk.
+- README, Paper 1 table: the 11 % between A and B were credited to SNN and cerebellum. B also adds
+  drives and the behaviour planner, and in the code of that tag the output trained by R-STDP does not
+  reach the joints. A note says so now.
+- README: the claim that every overlay value was real since v0.8.1 was not true.
+
+### Wrong or invented numbers, repaired
+
+- **Learning signal in the log.** With the default `--log-every 1000` every record fell on a step of
+  the periodic dream and held the signal of the dream instead of that of the waking network. The
+  same run looked like "reward 100 %, modulator always positive"; in truth the prediction error
+  makes up about 62 %, and the modulator is negative in 83 % of steps. `analyze_reward_gradient.py`
+  drew the wrong conclusion from it. Conclusions from older logs about `snn_pe_in`,
+  `snn_reward_in`, `snn_combined` and `snn_modulator` have to be checked again.
+- **Version.** Every log since v0.8.1 carried `v0.8.1` in its header. It is the package version now.
+- **"Learning" in the overlay** showed the prediction error of the body's forward model. The label is
+  "Body PE" now.
+- **Best upright streak** on the end card was always 0, because the log did not hold it.
+- **Missing numbers** are written as a dash, not as 0.0000. Placeholder names and versions
+  ("Freenove", "Go2", "v0.4.3", 50000 steps) are gone.
+
+### Fixed: `--same-start` together with `--synaptic-scaling`
+
+Found by a third outside review of v0.8.4.2. A frozen run applied the scaling twice, a learning run
+once, so the start weights differed (by at most 2.4e-07, in 244 of 8,251 synapses). They are identical
+now, and the test covers every combination of `--freeze-weights` with the scaling switches.
+
+New tests in `tests/test_real_values.py`: the log reports the waking network, missing numbers show as
+a dash, and no display contains one of the removed claims.
+
+Package version stamps: all eight markers now carry `0.8.4.3`.
+
 ## v0.8.4.2 — Two displays that claimed too much, and finer control runs (2026-12-28)
 
 A second outside review showed that `actor_competence` reaches 100 % with frozen weights. Following

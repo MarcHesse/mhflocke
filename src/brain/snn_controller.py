@@ -16,7 +16,7 @@ v0.5.0: Per-population Izhikevich (a,b,c,d) parameters + recovery variable u.
          Issue #106: Performance optimizations (torch.no_grad, pre-alloc).
 """
 
-__version__ = "0.5.9"     # module version (MAJOR.MINOR; MAJOR = contract change)
+__version__ = "0.5.10"    # module version (MAJOR.MINOR; MAJOR = contract change)
 #   0.5.6 (23.12.2026): freeze_weights() / weights_checksum() / verify_frozen_weights()
 #   for control runs without learning (Logbook #376). Not frozen = unchanged.
 #   0.5.5 (17.10.2026): SNNConfig.rstdp_w_max (default 1.0 = unchanged): bound
@@ -348,7 +348,7 @@ class SNNController:
                 self._apply_synaptic_scaling()
             self._rebuild_sparse_weights()
 
-    def freeze_weights(self):
+    def freeze_weights(self, bounded=False):
         """Hold all synapses and weights for the rest of the run.
 
         The bounds are applied first, as the first R-STDP step of a learning run does:
@@ -356,7 +356,8 @@ class SNNController:
         """
         if self._weights_frozen:
             return
-        self.bound_weights()
+        if not bounded:          # the caller has applied the bounds already; a second time moves the
+            self.bound_weights()     # weights again when synaptic scaling is on (#464)
         self._weights_frozen = True
         self._frozen_checksum = self.weights_checksum()
 

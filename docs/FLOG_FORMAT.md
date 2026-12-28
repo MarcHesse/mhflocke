@@ -1,9 +1,13 @@
 # FLOG Binary Format — Structure Documentation
 
-**MH-FLOCKE Level 15 v0.8.4.2**
-**Document Version:** 1.7 — December 28, 2026
+**MH-FLOCKE Level 15 v0.8.4.3**
+**Document Version:** 1.8 — December 28, 2026
 
 Changelog:
+- 1.8 (December 2026, v0.8.4.3): `snn_pe_in`, `snn_reward_in`, `snn_combined` and `snn_modulator` are
+  those of the waking network. Before, with the default `--log-every 1000`, every record fell on a step
+  of the periodic dream and held the values of the dream. `version` in the header is the package
+  version (it was fixed at v0.8.1). `best_upright_streak` added.
 - 1.7 (December 2026, v0.8.4.2): `actor_competence`, `cpg_weight` and `snn_mix` described as what they
   measure. None of them is a share of the network or evidence of learning.
 - 1.6 (December 2026, v0.8.4.1): `dream_error` added, `c_level` described as what it is: a checklist.
@@ -174,6 +178,7 @@ Recorded every 1000 steps. Contains all brain/body metrics.
 | upright            | float  | Uprightness (0-1)                          |
 | is_fallen          | int    | Currently fallen? (0/1)                    |
 | recoveries         | int    | Recovery count                             |
+| best_upright_streak| int    | Longest time without a fall, in steps      |
 | vel_mps            | float  | Velocity in m/s                            |
 | behavior           | string | Current behavior (see §5)                  |
 

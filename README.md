@@ -6,19 +6,19 @@
 
 **Biologically Grounded Embodied Cognition for Quadruped Locomotion Learning**
 
-A simulated quadruped learns to refine its locomotion through a 15-step closed-loop cognitive
-architecture that integrates spiking neural networks, a cerebellar forward model, a central
+A simulated quadruped walks with an innate gait. On top of it runs a 15-step closed-loop cognitive
+architecture that is meant to refine this gait through experience. It integrates spiking neural networks, a cerebellar forward model, a central
 pattern generator, embodied emotions, and reward-modulated spike-timing-dependent plasticity
 (R-STDP). The system is a **hybrid by design**: an innate CPG provides the base gait, and the
 SNN + cerebellum are designed to refine it on top — closer to how a young animal's brainstem and
 spinal cord come pre-wired while the cerebellum and cortex calibrate them with experience.
 
-> **This `main` branch is the Bittle-only public release (v0.8.4.2).** The active hardware
+> **This `main` branch is the Bittle-only public release (v0.8.4.3).** The active hardware
 > platform is the [Petoi Bittle X](https://www.petoi.com/products/petoi-bittle-x). Earlier
 > platforms (Unitree Go2 ablation, Freenove sim-to-real) are preserved as paper checkpoints —
 > see the tags below.
 
-> **Status in v0.8.4.2.** In the default configuration the learning path does not yet do what the
+> **Status in v0.8.4.3.** In the default configuration the learning path does not yet do what the
 > architecture describes: in simulation the decoded R-STDP output does not reach the joints, the
 > R-STDP timing rule has an inverted sign, several modules compute values that nobody reads, and
 > on the Bittle the cerebellum did not make the torso calmer. Each defect has an opt-in repair;
@@ -66,8 +66,8 @@ the joint command; the rest is the innate gait.
 checklist of modules, and the PCI is a complexity measure of the network. Neither is evidence that
 the system experiences anything.
 
-The interesting behaviour lives in the interaction: reflexes provide the scaffold, learning
-refines it. This is a design principle, not a limitation.
+The design idea is that reflexes provide the scaffold and learning refines it. How far this works
+today is in the status note above.
 
 ## Architecture
 
@@ -209,7 +209,7 @@ upright by hand, or pass `--recover` to drive the OpenCat stand posture on side/
 > [bittle-mujoco/docs/CONTACT_DIAGNOSTIC.md](https://github.com/MarcHesse/bittle-mujoco/blob/main/docs/CONTACT_DIAGNOSTIC.md)
 > and not yet changed in the model.
 
-## Published validation (Paper 1, Unitree Go2)
+## Published result (Paper 1, Unitree Go2)
 
 The 10-seed ablation in Paper 1 was run on the Unitree Go2 (reproducible at tag
 `v0.4.1-paper1`):
@@ -223,10 +223,16 @@ The 10-seed ablation in Paper 1 was run on the Unitree Go2 (reproducible at tag
 **How to read this honestly.** The B configurations train on an external, shaped reward —
 `R_ext(t) = 0.8·v_forward + 0.2·upright` — applied via R-STDP on top of the innate CPG gait.
 The large gap over PPO is **mostly the CPG locomotion prior**, not the SNN learning to walk by
-itself: the SNN + cerebellum's own marginal contribution over CPG-only (A → B) is about **+11%
-distance**, alongside a collapse in seed-to-seed variance (σ 6.14 → 0.67) and zero falls. The
+itself: going from A to B adds about **11 % distance**, together with a smaller seed-to-seed variance
+(σ 6.14 → 0.67) and no falls. The
 phrases "from scratch", "no reward shaping", and "no end-to-end RL" do **not** apply to these
 numbers.
+
+**Note of December 2026.** The step from A to B adds several things at once: the SNN with R-STDP, the
+cerebellum, the drives and the behaviour planner. In the code of the tag `v0.4.1-paper1` the decoded
+output of the layer that R-STDP trains is passed to `compute_corrections()` and not used there, so
+with the cerebellum on it had no direct effect on the joints. The 11 % can therefore not be credited
+to that output, and the table does not show which of the added parts made the difference.
 
 A separate **intrinsic-reward line** (`train_baby.py --reward-blend 0`) learns from body signals
 alone — vestibular comfort, curiosity, proprioceptive prediction error — with no external
@@ -235,7 +241,8 @@ benchmark numbers above.
 
 ## Ablation Design
 
-Three configurations isolate component contributions:
+Three configurations, each adding a group of parts to the one before. They compare groups, not
+single parts:
 
 - **A (CPG only)** — spinal reflexes + vestibular. The minimal baseline.
 - **B (SNN + Cerebellum)** — adds R-STDP learning, cerebellar forward model, drives, behaviour planner.
@@ -250,7 +257,7 @@ standalone dashboard provides real-time analysis:
 python flog_server.py
 ```
 
-Features: distance/velocity charts, fall detection, CPG/actor weight tracking, cerebellar
+Features: distance/velocity charts, fall detection, stroke of the innate gait, cerebellar
 prediction error, behavioural state timeline.
 
 ## Looking at the substrate (v0.8.2)
@@ -276,8 +283,9 @@ python scripts/analyze_locomotion.py creatures/bittle/<run>/training_log.bin
 ```
 
 On the default settings the learning signal is dominated by the prediction-error branch: it is
-taken in 98.7 % of steps (seed 42), leaving the reward term `1 - pe_blend` = 10 % of the signal,
-and without a baseline the modulator carries the same sign in 92 % of steps. Four flags on
+taken in more than 98 % of steps. There the reward is weighted with `1 - pe_blend` = 0.1; it makes up
+about 38 % of the magnitude of the signal, and without a baseline the modulator has the same sign in
+83 % of steps (10,000 steps, seed 42, v0.8.4.3, Linux, every 7th step logged). Four flags on
 `train_baby.py` change this — `--reward-baseline`, `--pe-blend`, `--eligibility-decay`,
 `--eligibility-consume` — and all of them default to the previous behaviour. The field list is
 in `docs/FLOG_FORMAT.md`.
@@ -305,9 +313,9 @@ The Brain3D visualization in rendered videos shows actual SNN topology and spike
 the training data.
 
 > **v0.8.1 — real overlay data.** A few readouts in the rendered dashboard overlay were still
-> placeholders, shown for demonstration. As of v0.8.1 they are all wired through to the real
-> values from the training log; a reading that isn't available in a given run is shown as `—`
-> rather than a stand-in. You can verify a log carries real values with
+> placeholders, shown for demonstration. v0.8.1 replaced most of them, but not all: until v0.8.4.2
+> a missing number could still appear as 0.0000, and some labels said something else than the value
+> behind them. Since v0.8.4.3 a number that is not in the log is shown as `—`, and a test checks it. You can verify a log carries real values with
 > `python scripts/check_flog.py <run>/training_log.bin`.
 
 ## Project Structure
