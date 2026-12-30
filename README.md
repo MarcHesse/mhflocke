@@ -400,6 +400,14 @@ See [CHANGELOG.md](CHANGELOG.md) for full version history.
 
 This project is licensed under the [Apache License 2.0](http://www.apache.org/licenses/LICENSE-2.0).
 
+It builds on the work of others, with thanks:
+
+| Part | Author and source | License |
+|---|---|---|
+| Bittle meshes, URDF geometry | Toshinori Kitamura, [PetoiCamp/ros_opencat](https://github.com/PetoiCamp/ros_opencat) | MIT, [text](creatures/bittle/LICENSE_BITTLE_URDF.txt) |
+| Gait and pose tables, playback timing, balance reflex | Rongzhong Li, [PetoiCamp/OpenCatEsp32](https://github.com/PetoiCamp/OpenCatEsp32) | MIT, [text and list of files](creatures/bittle/LICENSE_OPENCAT.txt) |
+| Structure of the MuJoCo model | [gravesreid/mujoco_mpc_bittle](https://github.com/gravesreid/mujoco_mpc_bittle) | Apache 2.0, [details](creatures/bittle/LICENSE_BITTLE.txt) |
+
 The Unitree Go2 MJCF model used in the Paper 1 ablation (available at tag `v0.4.1-paper1`) is
 from the [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) project (Google
 DeepMind), derived from [Unitree Robotics](https://www.unitree.com/) URDF descriptions and

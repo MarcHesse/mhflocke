@@ -5,6 +5,7 @@ Auto-extracted from InstinctBittleESP.h (OpenCatEsp32).
 
 Source: https://github.com/PetoiCamp/OpenCatEsp32
 License: MIT License, Copyright (c) 2021 Rongzhong Li
+(creatures/bittle/LICENSE_OPENCAT.txt)
 
 Poses: 16 values per pose (all 16 DOF in OpenCat degrees).
 Gaits: N frames x 8 values (walking DOF indices 8-15, OpenCat degrees).

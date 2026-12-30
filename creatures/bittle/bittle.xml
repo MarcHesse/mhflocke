@@ -1,4 +1,9 @@
 <!-- Petoi Bittle X — MuJoCo MJCF for MH-FLOCKE
+     Modified by Marc Hesse for Bittle X. MJCF structure adapted from
+     gravesreid/mujoco_mpc_bittle, mjpc/tasks/bittle/bittle_scaled.xml
+     (Apache License 2.0). Changes include masses, joint limits and sensors.
+     Meshes, positions and joint axes: PetoiCamp/ros_opencat (MIT License).
+     See LICENSE_BITTLE.txt for sources and LICENSE for the Apache terms.
      SINGLE SOURCE OF TRUTH for the Bittle BODY.
      Synced 2026-06-08 from the published, menagerie-quality model
        github.com/MarcHesse/bittle-mujoco

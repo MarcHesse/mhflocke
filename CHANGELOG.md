@@ -2,6 +2,19 @@
 
 All notable changes to MH-FLOCKE. Dates are YYYY-MM-DD.
 
+## Unreleased
+
+### License notices
+
+- `creatures/bittle/LICENSE_OPENCAT.txt` is new: the full MIT text for the parts of the OpenCat firmware
+  (Copyright (c) 2021 Rongzhong Li) and the list of files that use them. Until now the text was missing, and
+  `opencat_balance.py`, a port of `adjust()` from `motion.h`, was named as such only in the file itself.
+- `creatures/bittle/LICENSE_BITTLE.txt` gave the wrong origin for the meshes. All 41 are the STL meshes of
+  PetoiCamp/ros_opencat (MIT, Copyright (c) 2018 Toshinori Kitamura), converted to OBJ, and not the OBJ files of
+  gravesreid/mujoco_mpc_bittle. Checked mesh by mesh: triangles, area, volume and size agree.
+- The README names all three sources. `tests/test_licences.py` fails when a notice is missing.
+- Only comments changed in the code.
+
 ## v0.8.4.4 — The analysis scripts checked against the code they describe (2026-12-28)
 
 A fourth outside review found an analysis script that credited the prediction error with a share of

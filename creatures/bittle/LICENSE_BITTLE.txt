@@ -3,21 +3,27 @@ Bittle MJCF Model for MH-FLOCKE
 
 Based on three sources:
 
-1. gravesreid/mujoco_mpc_bittle
-   License: Apache License 2.0
-   Source: https://github.com/gravesreid/mujoco_mpc_bittle
-   OBJ meshes and MJCF structure adapted from bittle_scaled.xml
-
-2. PetoiCamp/ros_opencat
-   License: MIT License
+1. PetoiCamp/ros_opencat
+   License: MIT License, full text in LICENSE_BITTLE_URDF.txt
    Copyright (c) 2018 Toshinori Kitamura
    Source: https://github.com/PetoiCamp/ros_opencat
-   Original URDF model of Petoi Bittle
+           petoi_ROS_model_docs/bittle_ros/bittle_description/
+   All 41 meshes in meshes_obj/ are the STL meshes of this package, converted
+   to OBJ. Positions and joint axes in bittle.xml come from its URDF.
+
+2. gravesreid/mujoco_mpc_bittle
+   License: Apache License 2.0, full text in the LICENSE file of this repository
+   Source: https://github.com/gravesreid/mujoco_mpc_bittle
+   MJCF structure adapted from bittle_scaled.xml, and changed since. The OBJ
+   meshes of that project are not part of this repository.
 
 3. PetoiCamp/OpenCatEsp32
-   License: MIT License
+   License: MIT License, full text in LICENSE_OPENCAT.txt
    Copyright (c) 2021 Rongzhong Li
    Source: https://github.com/PetoiCamp/OpenCatEsp32
-   Gait and pose data extracted from InstinctBittleESP.h
+   Gait and pose data, playback timing and balance reflex, see LICENSE_OPENCAT.txt
+
+Masses, inertials, joint limits, collision geoms, sensors, actuators and
+keyframes are from MH-FLOCKE; the changes are described in bittle.xml.
 
 All licenses are compatible with MH-FLOCKE's Apache 2.0 license.

@@ -7,6 +7,10 @@ Same interface as MogliCPG: compute() returns ctrl deltas.
 The OpenCat gaits are proven stable on real hardware and in MuJoCo simulation.
 This class cycles through the pre-recorded frames at the correct rate,
 producing the exact same motor commands as the real Bittle firmware.
+
+Gait tables: https://github.com/PetoiCamp/OpenCatEsp32
+License of the tables: MIT License, Copyright (c) 2021 Rongzhong Li
+(creatures/bittle/LICENSE_OPENCAT.txt)
 """
 
 __version__ = "1.1"       # module version (MAJOR.MINOR; MAJOR = contract change)

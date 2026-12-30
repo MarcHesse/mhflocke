@@ -28,7 +28,10 @@ Conversion chain:
     rest_deg: upper leg = 75, lower leg = -80 (see REST_LOWER below)
     axis_sign: per-actuator, from MJCF joint axis definitions
 
-Reference: OpenCatEsp32/src/OpenCat.h, InstinctBittleESP.h
+Reference: OpenCatEsp32/src/OpenCat.h, InstinctBittleESP.h, skill.h, motion.h
+Source: https://github.com/PetoiCamp/OpenCatEsp32
+License of the tables and the playback timing: MIT License, Copyright (c) 2021 Rongzhong Li
+(creatures/bittle/LICENSE_OPENCAT.txt)
 """
 
 __version__ = "2.4"      # module version (MAJOR.MINOR; MAJOR = contract change)

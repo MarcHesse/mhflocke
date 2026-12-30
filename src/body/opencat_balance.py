@@ -3,7 +3,10 @@
 Reads roll/pitch from MuJoCo IMU (quaternion) and computes per-joint
 servo angle corrections to keep the Bittle upright.
 
-Reference: PetoiCamp/OpenCatEsp32-Quadruped-Robot src/motion.h lines 260-332
+Source: https://github.com/PetoiCamp/OpenCatEsp32-Quadruped-Robot, src/motion.h lines 260-332
+License: MIT License, Copyright (c) 2021 Rongzhong Li (creatures/bittle/LICENSE_OPENCAT.txt)
+Changed: Python instead of C++, 8 joints instead of 16, roll and pitch from the MuJoCo quaternion,
+a gain scale, and a damper of 15 instead of 5 degrees per step.
 """
 import numpy as np
 import math
